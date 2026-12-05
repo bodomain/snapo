@@ -1,3 +1,8 @@
+mod components;
+mod focus;
+mod settings;
+mod shell;
+
 use crate::{
     command,
     history::{self, Entry, Filter, Session, View},
@@ -8,9 +13,11 @@ use crate::{
 };
 use anyhow::Result;
 use chrono::{Datelike, Local, NaiveDate};
+use components::{Action, Icon, empty_state, heading};
 use eframe::egui::{
     self, Align, Align2, Color32, FontFamily, FontId, Layout, RichText, Sense, Stroke, Vec2,
 };
+use focus::RecentActivity;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -45,41 +52,41 @@ struct Palette {
 
 const LIGHT: Palette = Palette {
     dark: false,
-    ink: Color32::from_rgb(30, 43, 66),
-    muted: Color32::from_rgb(103, 117, 139),
-    accent: Color32::from_rgb(64, 88, 204),
-    tint: Color32::from_rgb(233, 238, 252),
-    background: Color32::from_rgb(245, 247, 251),
-    line: Color32::from_rgb(222, 228, 238),
-    teal: Color32::from_rgb(39, 133, 121),
-    danger: Color32::from_rgb(175, 61, 77),
-    surface: Color32::WHITE,
-    notice_error_bg: Color32::from_rgb(252, 237, 240),
+    ink: Color32::from_rgb(32, 46, 39),
+    muted: Color32::from_rgb(86, 102, 91),
+    accent: Color32::from_rgb(167, 71, 34),
+    tint: Color32::from_rgb(232, 239, 226),
+    background: Color32::from_rgb(246, 246, 239),
+    line: Color32::from_rgb(217, 222, 212),
+    teal: Color32::from_rgb(53, 115, 91),
+    danger: Color32::from_rgb(166, 52, 63),
+    surface: Color32::from_rgb(255, 254, 249),
+    notice_error_bg: Color32::from_rgb(254, 235, 230),
     activity: [
-        Color32::from_rgb(64, 88, 204),
-        Color32::from_rgb(39, 133, 121),
-        Color32::from_rgb(186, 130, 57),
-        Color32::from_rgb(143, 99, 174),
-        Color32::from_rgb(191, 100, 120),
-        Color32::from_rgb(64, 143, 173),
+        Color32::from_rgb(167, 71, 34),
+        Color32::from_rgb(53, 115, 91),
+        Color32::from_rgb(166, 131, 47),
+        Color32::from_rgb(116, 95, 159),
+        Color32::from_rgb(181, 91, 112),
+        Color32::from_rgb(64, 119, 144),
     ],
 };
 
 const DARK: Palette = Palette {
     dark: true,
-    ink: Color32::from_rgb(232, 237, 247),
-    muted: Color32::from_rgb(150, 160, 180),
-    accent: Color32::from_rgb(122, 146, 255),
-    tint: Color32::from_rgb(40, 49, 73),
-    background: Color32::from_rgb(17, 21, 31),
-    line: Color32::from_rgb(45, 54, 78),
-    teal: Color32::from_rgb(77, 183, 168),
-    danger: Color32::from_rgb(235, 120, 135),
-    surface: Color32::from_rgb(25, 30, 45),
-    notice_error_bg: Color32::from_rgb(63, 34, 44),
+    ink: Color32::from_rgb(237, 241, 229),
+    muted: Color32::from_rgb(172, 188, 173),
+    accent: Color32::from_rgb(255, 170, 111),
+    tint: Color32::from_rgb(54, 75, 61),
+    background: Color32::from_rgb(20, 29, 25),
+    line: Color32::from_rgb(59, 75, 63),
+    teal: Color32::from_rgb(144, 211, 174),
+    danger: Color32::from_rgb(255, 160, 156),
+    surface: Color32::from_rgb(31, 43, 36),
+    notice_error_bg: Color32::from_rgb(69, 43, 39),
     activity: [
-        Color32::from_rgb(122, 146, 255),
-        Color32::from_rgb(77, 183, 168),
+        Color32::from_rgb(255, 170, 111),
+        Color32::from_rgb(144, 211, 174),
         Color32::from_rgb(224, 168, 92),
         Color32::from_rgb(168, 124, 200),
         Color32::from_rgb(214, 122, 144),
@@ -138,14 +145,6 @@ fn surface() -> Color32 {
 fn notice_error_bg() -> Color32 {
     palette().notice_error_bg
 }
-/// Ring and heading color of the running phase: focus in accent, breaks in teal.
-fn phase_color(phase: Phase) -> Color32 {
-    match phase {
-        Phase::Work => accent(),
-        Phase::ShortBreak | Phase::LongBreak => teal(),
-    }
-}
-
 #[derive(Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Page {
     #[default]
@@ -160,7 +159,7 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Self::Focus => "Fokus & Verlauf",
-            Self::Stats => "Stats",
+            Self::Stats => "Statistik",
             Self::Trash => "Papierkorb",
             Self::Conflicts => "Konflikte",
             Self::Settings => "Einstellungen",
@@ -267,6 +266,8 @@ pub struct Aftermath {
     store: Store,
     preferences: Preferences,
     entries: Vec<Entry>,
+    recent: RecentActivity,
+    activity_colors: ActivityColors,
     page: Page,
     filter: Filter,
     show_filters: bool,
@@ -338,6 +339,8 @@ impl Aftermath {
             store,
             preferences,
             entries: vec![],
+            recent: RecentActivity::from_entries(&[], Local::now().date_naive()),
+            activity_colors: ActivityColors::default(),
             page: Page::Focus,
             filter: Filter::default(),
             show_filters: false,
@@ -377,7 +380,11 @@ impl Aftermath {
     fn reload(&mut self) {
         self.last_reload = Instant::now();
         match self.store.entries() {
-            Ok(entries) => self.entries = entries,
+            Ok(entries) => {
+                self.recent = RecentActivity::from_entries(&entries, Local::now().date_naive());
+                self.activity_colors.register(&entries);
+                self.entries = entries;
+            }
             Err(e) => self.notify(format!("Verlauf konnte nicht geladen werden: {e}"), true),
         }
         match self.store.pending() {
@@ -698,397 +705,6 @@ impl Aftermath {
             run.clock.toggle_pause(Instant::now());
         }
     }
-    fn tabs(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("navigation")
-            .frame(
-                egui::Frame::new()
-                    .fill(surface())
-                    .inner_margin(egui::Margin::symmetric(14, 7)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let conflicts = self.entries.iter().filter(|e| e.conflicted()).count();
-                    for page in [
-                        Page::Focus,
-                        Page::Stats,
-                        Page::Trash,
-                        Page::Conflicts,
-                        Page::Settings,
-                    ] {
-                        let label = if page == Page::Conflicts && conflicts > 0 {
-                            format!("Konflikte ({conflicts})")
-                        } else {
-                            page.title().to_owned()
-                        };
-                        if nav(ui, &label, self.page == page) && self.page != page {
-                            self.page = page;
-                            self.selected = None;
-                        }
-                    }
-                    if self.page != Page::Focus
-                        && let Some(run) = &self.run
-                    {
-                        let now = Instant::now();
-                        let remaining = run.clock.remaining(now);
-                        let time = clock_text(
-                            remaining.unwrap_or_else(|| run.clock.elapsed(now)),
-                            remaining.is_some(),
-                        );
-                        let status = if self.save_failed {
-                            "Speicherfehler"
-                        } else if run.clock.paused {
-                            "Pausiert"
-                        } else {
-                            run.phase.label()
-                        };
-                        if ui
-                            .button(RichText::new(format!("{status} · {time}")).color(accent()))
-                            .on_hover_text("Zum Timer")
-                            .clicked()
-                        {
-                            self.page = Page::Focus;
-                            self.selected = None;
-                        }
-                    }
-                });
-            });
-    }
-    fn footer(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("status")
-            .frame(
-                egui::Frame::new()
-                    .fill(surface())
-                    .inner_margin(egui::Margin::symmetric(14, 5)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if self.syncing.is_some() {
-                        ui.spinner();
-                        ui.label("Synchronisierung läuft …");
-                    } else if self.remote.is_none() {
-                        ui.colored_label(subdued(), "●  Nur lokal");
-                    } else if self.sync_error.is_some() {
-                        ui.colored_label(danger(), "●  Synchronisierung fehlgeschlagen");
-                    } else {
-                        ui.colored_label(teal(), "●  Cloud-Synchronisierung aktiv");
-                    }
-                    if self.remote.is_some() {
-                        ui.label(
-                            RichText::new(format!("{} Revisionen ausstehend", self.pending))
-                                .size(12.0)
-                                .color(subdued()),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "Zuletzt: {}",
-                                self.last_success
-                                    .as_deref()
-                                    .map(short_timestamp)
-                                    .unwrap_or_else(|| "noch nie".into())
-                            ))
-                            .size(12.0)
-                            .color(subdued()),
-                        );
-                        if ui
-                            .add_enabled(
-                                self.syncing.is_none(),
-                                egui::Button::new("Jetzt synchronisieren"),
-                            )
-                            .clicked()
-                        {
-                            self.start_sync(ctx);
-                        }
-                    }
-                    if self.sync_error.is_some() && ui.small_button("Details").clicked() {
-                        self.page = Page::Settings;
-                        self.selected = None;
-                    }
-                });
-            });
-    }
-    fn timer_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let now = Instant::now();
-            if ui.available_width() >= 520.0 {
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(264.0, 0.0),
-                        Layout::top_down(Align::Center),
-                        |ui| {
-                            ui.set_width(264.0);
-                            self.timer_dial(ui, now);
-                        },
-                    );
-                    ui.add_space(16.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(ui.available_width());
-                        self.timer_info(ui);
-                        self.timer_controls(ui, ctx, now);
-                    });
-                });
-            } else {
-                ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                    self.timer_dial(ui, now);
-                    self.timer_info(ui);
-                });
-                self.timer_controls(ui, ctx, now);
-            }
-            if self.run.is_none()
-                && let Some(details) = self.timer_details
-            {
-                ui.separator();
-                match details {
-                    TimerDetails::Plan => self.timer_plan(ui),
-                    TimerDetails::Command => self.timer_command(ui, now),
-                }
-            }
-        });
-    }
-    /// The focus timer as a large clock dial: a watch face whose progress ring
-    /// sweeps like a hand, with the time at its center. The dial claims the
-    /// available room but stays proportionate on short windows, so the compact
-    /// layout keeps room for the history below.
-    fn timer_dial(&self, ui: &mut egui::Ui, now: Instant) {
-        let (time, progress, phase, paused) = if let Some(run) = &self.run {
-            let elapsed = run.clock.elapsed(now);
-            let remaining = run.clock.remaining(now);
-            (
-                clock_text(remaining.unwrap_or(elapsed), remaining.is_some()),
-                run.clock
-                    .target
-                    .map(|target| elapsed.as_secs_f32() / target.as_secs_f32()),
-                run.phase,
-                run.clock.paused,
-            )
-        } else {
-            (
-                if self.preferences.plan.endless {
-                    "00:00".into()
-                } else {
-                    format!("{:02}:00", self.preferences.plan.work)
-                },
-                None,
-                Phase::Work,
-                false,
-            )
-        };
-        // Height budget of navigation, status bar and panel margins. The dial
-        // shrinks on short windows so the history below stays visible even
-        // with open filters, and it stops at the column width on tall ones.
-        const CHROME: f32 = 110.0;
-        let diameter = ui
-            .available_width()
-            .min((ui.ctx().viewport_rect().height() - CHROME) * 0.36)
-            .clamp(150.0, 252.0);
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
-        let painter = ui.painter().clone();
-        let center = rect.center();
-        let weight = 13.0;
-        let radius = diameter / 2.0 - weight / 2.0 - 1.0;
-        let face = Color32::from_rgba_unmultiplied(tint().r(), tint().g(), tint().b(), 38);
-        painter.circle_filled(center, radius, face);
-        for tick in 0..12 {
-            let angle = tick as f32 * (std::f32::consts::TAU / 12.0);
-            let direction = Vec2::new(angle.cos(), angle.sin());
-            let outer = radius - weight / 2.0 - 4.0;
-            painter.line_segment(
-                [
-                    center + direction * (outer - 6.0),
-                    center + direction * outer,
-                ],
-                Stroke::new(2.0_f32, hairline()),
-            );
-        }
-        painter.circle_stroke(center, radius, Stroke::new(weight, tint()));
-        if let Some(progress) = progress.filter(|progress| *progress > 0.0) {
-            let color = if self.save_failed {
-                danger()
-            } else {
-                let color = phase_color(phase);
-                if paused {
-                    color.gamma_multiply(0.55)
-                } else {
-                    color
-                }
-            };
-            if progress >= 1.0 {
-                painter.circle_stroke(center, radius, Stroke::new(weight, color));
-            } else {
-                let sweep = progress * std::f32::consts::TAU;
-                let steps = (sweep * 48.0).round().max(2.0) as usize;
-                let points = (0..=steps)
-                    .map(|step| {
-                        let angle =
-                            -std::f32::consts::FRAC_PI_2 + sweep * (step as f32 / steps as f32);
-                        center + Vec2::new(angle.cos(), angle.sin()) * radius
-                    })
-                    .collect::<Vec<_>>();
-                painter.add(egui::Shape::line(points, Stroke::new(weight, color)));
-            }
-        }
-        let shrink = if time.len() > 5 {
-            5.0 / time.len() as f32
-        } else {
-            1.0
-        };
-        painter.text(
-            center + Vec2::new(0.0, -diameter * 0.05),
-            Align2::CENTER_CENTER,
-            time,
-            FontId::monospace(diameter * 0.24 * shrink),
-            ink(),
-        );
-        // The phase label sits inside the dial, so the card needs no heading
-        // row beside the clock and stays flat on short windows.
-        let word = if self.run.is_some() {
-            phase.label()
-        } else {
-            "Fokustimer"
-        };
-        let word_color = if self.run.is_none() {
-            ink()
-        } else if self.save_failed {
-            danger()
-        } else {
-            phase_color(phase)
-        };
-        painter.text(
-            center + Vec2::new(0.0, diameter * 0.13),
-            Align2::CENTER_CENTER,
-            word,
-            FontId::proportional((diameter * 0.09).clamp(13.0, 18.0)),
-            word_color,
-        );
-        let status = if self.save_failed {
-            Some(("Speicherfehler", danger()))
-        } else if paused {
-            Some(("pausiert", subdued()))
-        } else {
-            None
-        };
-        if let Some((status, color)) = status {
-            painter.text(
-                center + Vec2::new(0.0, diameter * 0.25),
-                Align2::CENTER_CENTER,
-                status,
-                FontId::proportional((diameter * 0.07).clamp(10.0, 13.0)),
-                color,
-            );
-        }
-    }
-    /// Context line beside the dial: cycle position while running, the plan
-    /// summary while idle.
-    fn timer_info(&self, ui: &mut egui::Ui) {
-        if let Some(run) = &self.run {
-            if run.clock.target.is_some() {
-                muted(ui, &format!("Zyklus {} von {}", run.cycle, run.plan.cycles));
-            } else {
-                muted(ui, "Ohne Zeitlimit");
-            }
-        } else {
-            let plan = &self.preferences.plan;
-            if plan.endless {
-                muted(ui, "Ohne Zeitlimit");
-            } else {
-                muted(
-                    ui,
-                    &format!(
-                        "{} × {} min · {} min Pause",
-                        plan.cycles, plan.work, plan.short_break
-                    ),
-                );
-            }
-        }
-    }
-    fn timer_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
-        if let Some(run) = &self.run {
-            let paused = run.clock.paused;
-            let pause = run.phase != Phase::Work;
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&run.clock.session.activity)
-                        .size(18.0)
-                        .strong(),
-                )
-                .truncate(),
-            )
-            .on_hover_text(&run.clock.session.activity);
-            if !run.clock.session.comment.is_empty() {
-                ui.add(
-                    egui::Label::new(RichText::new(&run.clock.session.comment).color(subdued()))
-                        .truncate(),
-                )
-                .on_hover_text(&run.clock.session.comment);
-            }
-            ui.horizontal_wrapped(|ui| {
-                if self.save_failed {
-                    if primary(ui, "Speichern wiederholen", 0.0).clicked() {
-                        let complete = self.run.as_ref().is_some_and(|r| r.clock.complete(now));
-                        self.finish_action(complete, ctx, now, true);
-                    }
-                } else if primary(ui, if paused { "Fortsetzen" } else { "Pausieren" }, 0.0)
-                    .on_hover_text("F2")
-                    .clicked()
-                    && let Some(run) = &mut self.run
-                {
-                    run.clock.toggle_pause(now);
-                }
-                if !self.save_failed
-                    && ui
-                        .button(if pause {
-                            "Timer beenden"
-                        } else {
-                            "Speichern & beenden"
-                        })
-                        .clicked()
-                {
-                    self.finish_action(false, ctx, now, true);
-                }
-                if ui.button("Verwerfen").clicked() {
-                    self.dialog = Some(Dialog::Discard);
-                }
-            });
-            return;
-        }
-
-        let mut start = false;
-        ui.columns(2, |columns| {
-            columns[0].label("Aktivität");
-            let input = columns[0].add(
-                egui::TextEdit::singleline(&mut self.preferences.activity)
-                    .hint_text("Was steht an?")
-                    .min_size(Vec2::new(0.0, 29.0))
-                    .desired_width(f32::INFINITY),
-            );
-            start = input.lost_focus() && columns[0].input(|i| i.key_pressed(egui::Key::Enter));
-            columns[1].label("Notiz");
-            let input = columns[1].add(
-                egui::TextEdit::singleline(&mut self.preferences.comment)
-                    .hint_text("Optional")
-                    .min_size(Vec2::new(0.0, 29.0))
-                    .desired_width(f32::INFINITY),
-            );
-            start |= input.lost_focus() && columns[1].input(|i| i.key_pressed(egui::Key::Enter));
-        });
-        ui.horizontal_wrapped(|ui| {
-            if primary(ui, "Fokus starten", 0.0).clicked() || start {
-                self.start_timer(now);
-            }
-            for (details, label) in [
-                (TimerDetails::Plan, "Timer-Plan"),
-                (TimerDetails::Command, "Command-Line"),
-            ] {
-                let expanded = self.timer_details == Some(details);
-                if ui
-                    .add(egui::Button::new(label).selected(expanded))
-                    .clicked()
-                {
-                    self.timer_details = (!expanded).then_some(details);
-                }
-            }
-        });
-    }
     fn timer_plan(&mut self, ui: &mut egui::Ui) {
         let plan = &mut self.preferences.plan;
         ui.add_enabled_ui(!plan.endless, |ui| {
@@ -1141,30 +757,42 @@ impl Aftermath {
             "-a Aktivität · -t Notiz · -w Fokus · -b Kurze Pause · -lb Lange Pause · -c Zyklen · -e Ohne Zeitlimit",
         );
     }
-    fn filters(&mut self, ui: &mut egui::Ui) {
-        let extra_filters = [
+    fn filters(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let extra = [
             &self.filter.activity,
             &self.filter.since,
             &self.filter.until,
         ]
         .iter()
-        .filter(|value| !value.is_empty())
+        .filter(|v| !v.is_empty())
         .count();
-        let active = extra_filters > 0 || !self.filter.search.is_empty();
+        let active = extra > 0 || !self.filter.search.is_empty();
         ui.horizontal_wrapped(|ui| {
-            ui.add(
+            let width = (ui.available_width() * 0.30).clamp(125., 240.);
+            let input = ui.add(
                 egui::TextEdit::singleline(&mut self.filter.search)
                     .hint_text("Sitzungen suchen …")
-                    .min_size(Vec2::new(0.0, 29.0))
-                    .desired_width(210.0),
+                    .margin(egui::Margin {
+                        left: 28,
+                        right: 6,
+                        top: 6,
+                        bottom: 6,
+                    })
+                    .desired_width(width - 34.),
             );
-            let label = if extra_filters > 0 {
-                format!("Filter ({extra_filters})")
-            } else {
+            Icon::Search.paint(
+                ui.painter(),
+                input.rect.left_center() + egui::vec2(14., 0.),
+                15.,
+                subdued(),
+            );
+            let label = if extra == 0 {
                 "Filter".into()
+            } else {
+                format!("Filter ({extra})")
             };
-            if ui
-                .add(egui::Button::new(label).selected(self.show_filters))
+            if Icon::Filter
+                .button(ui, &label, Action::Toggle(self.show_filters))
                 .on_hover_text("Nach Aktivität und Datum filtern")
                 .clicked()
             {
@@ -1173,25 +801,36 @@ impl Aftermath {
             if active && ui.button("Filter zurücksetzen").clicked() {
                 self.filter = Filter::default();
             }
+            if self.page == Page::Stats {
+                if Icon::Download
+                    .button(ui, "CSV exportieren", Action::Secondary)
+                    .clicked()
+                {
+                    self.export_dialog();
+                }
+            } else {
+                self.selection_actions(ui, ctx);
+            }
         });
         if self.show_filters {
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.filter.activity)
                         .hint_text("Aktivität filtern")
-                        .desired_width(150.0),
+                        .desired_width(140.),
                 );
                 for (label, value) in [
                     ("Von", &mut self.filter.since),
                     ("Bis", &mut self.filter.until),
                 ] {
                     ui.horizontal(|ui| {
-                        ui.label(label);
+                        let caption = ui.label(label);
                         ui.add(
                             egui::TextEdit::singleline(value)
                                 .hint_text("JJJJ-MM-TT")
-                                .desired_width(100.0),
-                        );
+                                .desired_width(95.),
+                        )
+                        .labelled_by(caption.id);
                     });
                 }
             });
@@ -1200,109 +839,117 @@ impl Aftermath {
             ui.colored_label(danger(), e.to_string());
         }
     }
+
     fn history(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         previous_click: Option<egui::Id>,
     ) {
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if self.page == Page::Focus {
-                let today = Local::now().date_naive().to_string();
-                let (count, minutes) = self
-                    .entries
-                    .iter()
-                    .filter_map(Entry::active)
-                    .filter(|session| session.date == today)
-                    .fold((0, 0.0), |(count, minutes), session| {
-                        (count + 1, minutes + session.duration_minutes)
+        let short = ctx.content_rect().height() < 600.;
+        card()
+            .inner_margin(if short { 10 } else { 16 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if self.page == Page::Focus {
+                    ui.horizontal(|ui| {
+                        ui.label(heading("Verlauf", if short { 18. } else { 21. }));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if Icon::Plus
+                                .button(ui, "Sitzung ergänzen", Action::Secondary)
+                                .on_hover_text("Strg+N")
+                                .clicked()
+                            {
+                                self.dialog = Some(Dialog::Editor(Box::new(Editor::new(None))));
+                            }
+                            if Icon::Download
+                                .button(ui, "CSV exportieren", Action::Toggle(false))
+                                .clicked()
+                            {
+                                self.export_dialog();
+                            }
+                        });
                     });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Verlauf").size(20.0).strong());
-                    let sessions = if count == 1 { "Sitzung" } else { "Sitzungen" };
-                    muted(
-                        ui,
-                        &format!("Heute · {} · {count} {sessions}", format_minutes(minutes)),
-                    );
-                });
-            }
-            self.filters(ui);
-            let entries = self.filtered(self.page.view());
-            self.history_actions(ui, ctx, entries.len());
-
-            if entries.is_empty() {
-                let message = if [
-                    &self.filter.search,
-                    &self.filter.activity,
-                    &self.filter.since,
-                    &self.filter.until,
-                ]
-                .iter()
-                .any(|value| !value.is_empty())
-                {
-                    "Keine passenden Sitzungen."
-                } else {
-                    match self.page {
-                        Page::Trash => "Der Papierkorb ist leer.",
-                        Page::Conflicts => "Es gibt keine offenen Konflikte.",
-                        _ => "Starte den Timer oder ergänze eine Sitzung.",
+                    if short || ui.available_width() < 528. {
+                        muted(ui, &self.recent.today_summary());
                     }
-                };
-                ui.separator();
-                muted(ui, message);
-            } else {
-                self.history_table(ui, &entries, previous_click);
-            }
-        });
+                    ui.add_space(if short { 1. } else { 4. });
+                }
+                self.filters(ui, ctx);
+                let entries = self.filtered(self.page.view());
+                if entries.is_empty() {
+                    let active = [
+                        &self.filter.search,
+                        &self.filter.activity,
+                        &self.filter.since,
+                        &self.filter.until,
+                    ]
+                    .iter()
+                    .any(|v| !v.is_empty());
+                    let (icon, title, detail) = if active {
+                        (
+                            Icon::Search,
+                            "Keine passenden Sitzungen",
+                            "Passe deine Suche oder die Filter an.",
+                        )
+                    } else {
+                        match self.page {
+                            Page::Trash => (Icon::Trash, "Der Papierkorb ist leer.", ""),
+                            Page::Conflicts => (Icon::Check, "Keine offenen Konflikte", ""),
+                            _ => (
+                                Icon::List,
+                                "Noch keine Sitzungen",
+                                "Starte den Timer oder ergänze eine Sitzung.",
+                            ),
+                        }
+                    };
+                    empty_state(ui, icon, title, detail);
+                } else {
+                    let count = entries.len();
+                    ui.add_space(if short { 0. } else { 4. });
+                    self.history_table(ui, &entries, previous_click);
+                    if !short {
+                        muted(
+                            ui,
+                            &format!(
+                                "{} {}",
+                                count,
+                                if count == 1 { "Sitzung" } else { "Sitzungen" }
+                            ),
+                        );
+                    }
+                }
+            });
     }
-    fn history_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, count: usize) {
-        ui.horizontal_wrapped(|ui| {
-            if self.page == Page::Focus {
-                if ui
-                    .button("+ Sitzung ergänzen")
-                    .on_hover_text("Strg+N")
-                    .clicked()
+
+    fn selection_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(entry) = self.selected_entry() else {
+            return;
+        };
+        let edit = if entry.conflicted() {
+            "Konflikt auflösen"
+        } else {
+            "Bearbeiten"
+        };
+        if ui.button(edit).on_hover_text("Strg+E").clicked() {
+            self.dialog = Some(Dialog::Editor(Box::new(Editor::new(Some(entry.clone())))));
+        }
+        if !entry.conflicted() {
+            match self.page {
+                Page::Focus if ui.button("In Papierkorb").on_hover_text("Strg+D").clicked() => {
+                    self.dialog = Some(Dialog::Delete(entry));
+                }
+                Page::Trash
+                    if ui
+                        .button("Wiederherstellen")
+                        .on_hover_text("Strg+R")
+                        .clicked() =>
                 {
-                    self.dialog = Some(Dialog::Editor(Box::new(Editor::new(None))));
+                    self.restore_selected(ctx);
                 }
-                if ui.button("CSV exportieren").clicked() {
-                    self.export_dialog();
-                }
+                _ => {}
             }
-            if let Some(entry) = self.selected_entry() {
-                let edit = if entry.conflicted() {
-                    "Konflikt auflösen"
-                } else {
-                    "Bearbeiten"
-                };
-                if ui.button(edit).on_hover_text("Strg+E").clicked() {
-                    self.dialog = Some(Dialog::Editor(Box::new(Editor::new(Some(entry.clone())))));
-                }
-                if !entry.conflicted() {
-                    match self.page {
-                        Page::Focus
-                            if ui.button("In Papierkorb").on_hover_text("Strg+D").clicked() =>
-                        {
-                            self.dialog = Some(Dialog::Delete(entry));
-                        }
-                        Page::Trash
-                            if ui
-                                .button("Wiederherstellen")
-                                .on_hover_text("Strg+R")
-                                .clicked() =>
-                        {
-                            self.restore_selected(ctx);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if count > 0 {
-                let sessions = if count == 1 { "Sitzung" } else { "Sitzungen" };
-                muted(ui, &format!("{count} {sessions}"));
-            }
-        });
+        }
     }
     fn history_table(
         &mut self,
@@ -1310,14 +957,24 @@ impl Aftermath {
         entries: &[Entry],
         previous_click: Option<egui::Id>,
     ) {
-        const ROW_HEIGHT: f32 = 31.0;
+        let row_height = if ui.ctx().content_rect().height() < 600. {
+            31.
+        } else {
+            41.
+        };
+        let show_status = self.page != Page::Focus
+            || entries.iter().any(|e| {
+                e.conflicted()
+                    || (e.heads[0].legacy_id.is_some()
+                        && e.heads[0].session.clone().validated().is_err())
+            });
         let width = ui.available_width();
         let (_, table) =
-            ui.allocate_space(Vec2::new(width, ROW_HEIGHT * (entries.len() + 1) as f32));
+            ui.allocate_space(Vec2::new(width, row_height * (entries.len() + 1) as f32));
         let row_rect = |index: usize| {
             egui::Rect::from_min_size(
-                table.min + Vec2::new(0.0, index as f32 * ROW_HEIGHT),
-                Vec2::new(width, ROW_HEIGHT),
+                table.min + Vec2::new(0.0, index as f32 * row_height),
+                Vec2::new(width, row_height),
             )
         };
         let header = row_rect(0);
@@ -1325,14 +982,16 @@ impl Aftermath {
         history_cells(
             ui,
             header,
-            ["Datum / Uhrzeit", "Aktivität", "Dauer", "Notiz", "Status"]
-                .map(|label| RichText::new(label).strong().color(subdued())),
+            show_status,
+            None,
+            ["Aktivität", "Datum / Uhrzeit", "Dauer", "Notiz", "Status"]
+                .map(|label| heading(label, 12.).color(subdued())),
         );
 
         // Lay out the visible rows within the page's scroll area.
         let visible = ui.clip_rect().intersect(table);
-        let first = ((visible.top() - table.top()) / ROW_HEIGHT).floor() as usize;
-        let end = ((visible.bottom() - table.top()) / ROW_HEIGHT).ceil() as usize;
+        let first = ((visible.top() - table.top()) / row_height).floor() as usize;
+        let end = ((visible.bottom() - table.top()) / row_height).ceil() as usize;
         for index in first.max(1)..end.min(entries.len() + 1) {
             let entry = &entries[index - 1];
             let session = &entry.heads[0].session;
@@ -1360,9 +1019,12 @@ impl Aftermath {
             }
             if selected || response.hovered() || response.has_focus() {
                 ui.painter().rect_filled(row, 5, tint());
-            } else if index % 2 == 0 {
-                ui.painter().rect_filled(row, 5, background());
             }
+            ui.painter().hline(
+                row.x_range(),
+                row.bottom(),
+                Stroke::new(0.7_f32, hairline()),
+            );
 
             let mut validation_error = None;
             let status = if entry.conflicted() {
@@ -1375,17 +1037,25 @@ impl Aftermath {
             } else {
                 RichText::new("")
             };
-            let [timestamp, _, _, _, status] = history_cells(
+            let [activity, timestamp, _, note, status] = history_cells(
                 ui,
                 row,
+                show_status,
+                Some(self.activity_colors.get(&session.activity)),
                 [
-                    RichText::new(short_timestamp(&session.timestamp)).color(subdued()),
-                    RichText::new(&session.activity).strong(),
-                    RichText::new(format_minutes(session.duration_minutes)),
-                    RichText::new(&session.comment).color(subdued()),
+                    heading(&session.activity, 14.),
+                    RichText::new(history_timestamp(&session.timestamp))
+                        .size(12.)
+                        .color(subdued()),
+                    RichText::new(format_minutes(session.duration_minutes)).size(13.),
+                    RichText::new(&session.comment).size(13.).color(subdued()),
                     status,
                 ],
             );
+            activity.on_hover_text(&session.activity);
+            if !session.comment.is_empty() {
+                note.on_hover_text(&session.comment);
+            }
             timestamp.on_hover_text(format!(
                 "{}\nSitzung {}",
                 session.timestamp, entry.session_id
@@ -1395,58 +1065,20 @@ impl Aftermath {
             }
         }
     }
-    fn stats(&mut self, ui: &mut egui::Ui) {
-        self.filters(ui);
+    fn stats(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.filters(ui, ctx);
         let entries = self.filtered(View::History);
         let active: Vec<_> = entries.iter().filter_map(Entry::active).collect();
         let summary = stats::summarize(&active);
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format_minutes(summary.total_minutes))
-                    .size(30.0)
-                    .strong(),
-            );
-            muted(ui, &format!("Fokuszeit · {} Sitzungen", summary.sessions));
-            if ui.button("CSV exportieren").clicked() {
-                self.export_dialog();
-            }
-        });
-        ui.add_space(10.0);
-
-        card().inner_margin(14).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                kpi(ui, &format_minutes(summary.total_minutes), "Gesamtzeit");
-                kpi(ui, &summary.sessions.to_string(), "Sitzungen");
-                kpi(ui, &summary.activities.to_string(), "Aktivitäten");
-                kpi(
-                    ui,
-                    &format_minutes(summary.average_per_active_day),
-                    "Ø pro Tag",
-                );
-                kpi(
-                    ui,
-                    &summary
-                        .best_day
-                        .as_ref()
-                        .map(|(_, minutes)| format_minutes(*minutes))
-                        .unwrap_or_else(|| "–".into()),
-                    &summary
-                        .best_day
-                        .as_ref()
-                        .map(|(date, _)| format!("Bester Tag · {}", short_date(date)))
-                        .unwrap_or_else(|| "Bester Tag".into()),
-                );
-                kpi(ui, &summary.streak.to_string(), "Tage in Folge");
-            });
-        });
+        ui.add_space(6.);
+        report_metrics(ui, &summary);
         ui.add_space(12.0);
 
         card().inner_margin(14).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Kalenderjahr").size(19.0).strong())
+                ui.label(heading("Kalenderjahr", 20.))
                     .on_hover_text("Aggregierte Fokuszeit über ein Kalenderjahr, aufgeteilt nach Monaten oder ISO-Wochen.");
                 ui.add(
                     egui::DragValue::new(&mut self.preferences.stats_year)
@@ -1458,11 +1090,12 @@ impl Aftermath {
             });
             ui.add_space(6.0);
             let year = self.preferences.stats_year;
+            let weeks_selected = self.preferences.stats_granularity;
             let year_sessions = active
                 .iter()
                 .filter(|s| {
                     NaiveDate::parse_from_str(&s.date, "%Y-%m-%d")
-                        .map(|date| date.year() == year)
+                        .map(|date| if weeks_selected { date.iso_week().year() } else { date.year() } == year)
                         .unwrap_or(false)
                 })
                 .count();
@@ -1477,7 +1110,7 @@ impl Aftermath {
                     })
                     .collect();
                 let total: f64 = weeks.values().flat_map(|m| m.values()).sum();
-                stacked_bar_chart(ui, "Fokuszeit (Stunden)", "ISO-Woche", &bars, 220.0, 34.0);
+                stacked_bar_chart(ui, "ISO-Woche", &bars, &self.activity_colors);
                 total
             } else {
                 let months = stats::by_month(&active, year);
@@ -1490,7 +1123,7 @@ impl Aftermath {
                     })
                     .collect();
                 let total: f64 = months.values().flat_map(|m| m.values()).sum();
-                stacked_bar_chart(ui, "Fokuszeit (Stunden)", "Monat", &bars, 220.0, 52.0);
+                stacked_bar_chart(ui, "Monat", &bars, &self.activity_colors);
                 total
             };
             ui.add_space(6.0);
@@ -1501,7 +1134,7 @@ impl Aftermath {
         card().inner_margin(14).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Fokuszeit pro Tag").size(19.0).strong())
+                ui.label(heading("Fokuszeit pro Tag", 20.))
                     .on_hover_text("Jedes Segment steht für eine Sitzung. Bewege den Zeiger darüber für Details.");
                 if ui.add(egui::Button::new("Alle Kalendertage").selected(self.preferences.include_calendar_days))
                     .on_hover_text("Auch Tage ohne Fokuszeit anzeigen. Es gelten die Datumsfilter; ohne Datumsfilter gilt der Zeitraum zwischen der ersten und letzten Sitzung.")
@@ -1510,7 +1143,7 @@ impl Aftermath {
                 }
             });
             ui.add_space(6.0);
-            daily_focus_chart(ui, &active, self.preferences.include_calendar_days, &self.filter);
+            daily_focus_chart(ui, &active, self.preferences.include_calendar_days, &self.filter, &self.activity_colors);
         });
         ui.add_space(12.0);
 
@@ -1519,14 +1152,14 @@ impl Aftermath {
             ui.columns(2, |columns| {
                 card().show(&mut columns[0], |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Wochentag").size(19.0).strong())
+                    ui.label(heading("Wochentag", 20.))
                         .on_hover_text("Gesamte Fokuszeit je Wochentag.");
                     ui.add_space(8.0);
                     weekday_chart(ui, &active);
                 });
                 card().show(&mut columns[1], |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Tageszeit").size(19.0).strong())
+                    ui.label(heading("Tageszeit", 20.))
                         .on_hover_text("Fokuszeit nach Uhrzeit des Sitzungsbeginns.");
                     ui.add_space(8.0);
                     hour_chart(ui, &active);
@@ -1535,7 +1168,7 @@ impl Aftermath {
         } else {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("Wochentag").size(19.0).strong())
+                ui.label(heading("Wochentag", 20.))
                     .on_hover_text("Gesamte Fokuszeit je Wochentag.");
                 ui.add_space(8.0);
                 weekday_chart(ui, &active);
@@ -1543,7 +1176,7 @@ impl Aftermath {
             ui.add_space(12.0);
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("Tageszeit").size(19.0).strong())
+                ui.label(heading("Tageszeit", 20.))
                     .on_hover_text("Fokuszeit nach Uhrzeit des Sitzungsbeginns.");
                 ui.add_space(8.0);
                 hour_chart(ui, &active);
@@ -1553,92 +1186,33 @@ impl Aftermath {
 
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Aktivitäten").size(19.0).strong())
+            ui.label(heading("Aktivitäten", 20.))
                 .on_hover_text("Deine häufigsten Aktivitäten nach Fokuszeit.");
             ui.add_space(10.0);
-            activity_ranking(ui, &stats::by_activity(&active), summary.total_minutes);
+            activity_ranking(
+                ui,
+                &stats::by_activity(&active),
+                summary.total_minutes,
+                &self.activity_colors,
+            );
         });
         ui.add_space(12.0);
 
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Auswertung").size(19.0).strong());
+                ui.label(heading("Auswertung", 20.));
                 ui.selectable_value(&mut self.preferences.weekly, false, "Tage");
                 ui.selectable_value(&mut self.preferences.weekly, true, "ISO-Wochen");
             });
             ui.add_space(14.0);
-            egui::Grid::new("totals").num_columns(3).striped(true).spacing([36.0, 10.0]).show(ui, |ui| {
+            egui::Grid::new("totals").num_columns(3).max_col_width((ui.available_width()-60.)/3.).striped(true).spacing([18.0, 10.0]).show(ui, |ui| {
                 for label in ["Zeitraum", "Aktivität", "Fokuszeit"] { ui.label(RichText::new(label).strong().color(subdued())); } ui.end_row();
                 for ((period, activity), minutes) in history::totals(&entries, self.preferences.weekly).iter().rev() {
-                    ui.label(period); ui.label(activity); ui.label(format_minutes(*minutes)); ui.end_row();
+                    ui.label(period); ui.add(egui::Label::new(activity).truncate()).on_hover_text(activity); ui.label(format_minutes(*minutes)); ui.end_row();
                 }
             });
             ui.add_space(12.0); muted(ui, "Papierkorb und ungelöste Konflikte zählen nicht mit. Es gilt das aufgezeichnete Sitzungsdatum.");
-        });
-    }
-    fn settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Deine Daten").size(19.0).strong()); ui.add_space(12.0);
-            muted(ui, "Die App speichert jede Sitzung zuerst auf diesem Gerät.");
-            ui.label(self.store.path.display().to_string()); ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(self.syncing.is_none(), egui::Button::new("Python-Datenbank importieren")).clicked() { self.dialog = Some(Dialog::Import { path: String::new(), error: None }); }
-                if ui.button("CSV exportieren").clicked() { self.export_dialog(); }
-                if ui.button("Datenbank prüfen").clicked() {
-                    match self.store.check() { Ok(()) => self.notify("Datenbankprüfung erfolgreich.", false), Err(e) => self.notify(e.to_string(), true) }
-                }
-            });
-            ui.add_space(8.0); muted(ui, "Ein CSV-Export enthält aktive Sitzungen nach den Verlaufsfiltern. Er ist keine vollständige Datensicherung.");
-        });
-        ui.add_space(18.0);
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Darstellung").size(19.0).strong());
-            ui.add_space(12.0);
-            muted(ui, "Wähle das Farbschema der App.");
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.preferences.theme, Theme::Light, "Hell");
-                ui.selectable_value(&mut self.preferences.theme, Theme::Dark, "Dunkel");
-            });
-            ui.add_space(8.0);
-            muted(
-                ui,
-                "Die Auswahl wird gespeichert und gilt beim nächsten Start weiter.",
-            );
-        });
-        ui.add_space(18.0);
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Zwischen Geräten synchronisieren").size(19.0).strong()); ui.add_space(12.0);
-            muted(ui, "Synchronisierung über deine Turso-Datenbank. Aktive Timer bleiben auf diesem Gerät.");
-            ui.add_space(12.0);
-            match &self.configured {
-                Ok(remote) => {
-                    ui.label(&remote.url);
-                    let enabled = self.remote.is_some();
-                    if ui.add_enabled(self.syncing.is_none(), egui::Button::new(if enabled { "Cloud-Synchronisierung ausschalten" } else { "Cloud-Synchronisierung einschalten" })).clicked() {
-                        if enabled { self.remote = None; self.sync_error = None; self.sync_again = false; }
-                        else { self.remote = Some(remote.clone()); self.start_sync(ctx); }
-                    }
-                }
-                Err(message) => { ui.colored_label(subdued(), message); muted(ui, "TURSO_DATABASE_URL und TURSO_AUTH_TOKEN in .env setzen und die App neu starten. Mit --env-file lässt sich eine andere Datei wählen."); }
-            }
-            if let Some(error) = &self.sync_error { ui.add_space(12.0); ui.colored_label(danger(), error); }
-            ui.add_space(12.0);
-            muted(ui, "Bei aktiver Verbindung wird nach Änderungen und alle 15 Sekunden synchronisiert. Bei Verbindungsfehlern bleiben deine Änderungen lokal gespeichert.");
-            muted(ui, "Eine vorhandene Python-Cloud-Datenbank muss auf Schema v2 migriert sein. Verwende auf jedem Gerät eine eigene Desktop-Datenbank.");
-        });
-        ui.add_space(18.0);
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Tastenkürzel").size(19.0).strong()); ui.add_space(12.0);
-            for (keys, action) in [("F2", "Timer pausieren / fortsetzen"), ("Strg+N", "Sitzung ergänzen"), ("Strg+E", "Ausgewählte Sitzung bearbeiten"), ("Strg+D", "In den Papierkorb verschieben"), ("Strg+R", "Aus dem Papierkorb wiederherstellen"), ("Strg+S", "Jetzt synchronisieren"), ("F5", "Verlauf neu laden"), ("Strg+Q", "App beenden"), ("Escape", "Dialog abbrechen")] {
-                ui.horizontal(|ui| { ui.add_sized([90.0, 23.0], egui::Label::new(RichText::new(keys).monospace())); ui.label(action); });
-            }
-            ui.add_space(10.0); muted(ui, "Timer-Einstellungen werden gespeichert. Ein laufender Timer wird nach einem Prozessabbruch nicht wiederhergestellt.");
         });
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -1647,6 +1221,7 @@ impl Aftermath {
         };
         let mut close = false;
         let response = egui::Modal::new(egui::Id::new("dialog"))
+            .backdrop_color(Color32::from_rgba_unmultiplied(13, 30, 22, 126))
             .frame(card().inner_margin(24)).show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 90.0).clamp(300.0, 520.0));
                 match &mut dialog {
@@ -1676,7 +1251,8 @@ impl Aftermath {
                             field(ui, "Datum (JJJJ-MM-TT)", &mut editor.session.date);
                             field(ui, "Zeitstempel (ISO-Format, mit Zeitzone)", &mut editor.session.timestamp);
                             field(ui, "Dauer in Minuten", &mut editor.minutes);
-                            ui.label("Notiz"); ui.add(egui::TextEdit::multiline(&mut editor.session.comment).desired_rows(3).desired_width(f32::INFINITY));
+                            let caption = ui.label(heading("Notiz", 12.).color(subdued()));
+                            ui.add(egui::TextEdit::multiline(&mut editor.session.comment).margin(8).desired_rows(3).desired_width(f32::INFINITY)).labelled_by(caption.id);
                             if let Some(error) = &editor.error { ui.colored_label(danger(), error); }
                         });
                         ui.add_space(16.0); ui.horizontal(|ui| {
@@ -1790,7 +1366,6 @@ impl Aftermath {
 
 impl Aftermath {
     fn render(&mut self, ctx: &egui::Context) {
-        ctx.request_repaint_after(Duration::from_millis(200));
         let theme = self.preferences.theme;
         if theme != self.applied_theme {
             self.applied_theme = theme;
@@ -1809,57 +1384,84 @@ impl Aftermath {
         } else {
             None
         };
-        self.tabs(ctx);
-        self.footer(ctx);
+        self.navigation(ctx);
+        self.sync_footer(ctx);
+        let short = ctx.content_rect().height() < 600.;
+        let margin = if short {
+            10
+        } else if ctx.content_rect().width() < 850. {
+            16
+        } else {
+            24
+        };
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(background()).inner_margin(14))
+            .frame(egui::Frame::new().fill(background()).inner_margin(margin))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt(("page-scroll", self.page as u8))
-                    .show(ui, |ui| {
-                        if self.page != Page::Focus {
-                            ui.label(RichText::new(self.page.title()).size(23.0).strong());
-                            let subtitle = self.page.subtitle();
-                            if !subtitle.is_empty() {
-                                muted(ui, subtitle);
-                            }
-                        }
-                        if let Some((notice, error)) = &self.notice {
-                            let mut dismiss = false;
-                            egui::Frame::new()
-                                .fill(if *error { notice_error_bg() } else { tint() })
-                                .corner_radius(8)
-                                .inner_margin(8)
-                                .show(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.colored_label(
-                                            if *error { danger() } else { accent() },
-                                            notice,
-                                        );
-                                        if ui.small_button("×").clicked() {
-                                            dismiss = true;
-                                        }
+                let viewport = ui.available_rect_before_wrap();
+                let page_width = viewport.width().min(1200.);
+                let bounds = egui::Rect::from_center_size(
+                    viewport.center(),
+                    egui::vec2(page_width, viewport.height()),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("page-scroll", self.page as u8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width().min(page_width));
+                            self.page_header(ui);
+                            if let Some((notice, error)) = &self.notice {
+                                let mut dismiss = false;
+                                egui::Frame::new()
+                                    .fill(if *error { notice_error_bg() } else { tint() })
+                                    .corner_radius(8)
+                                    .inner_margin(8)
+                                    .show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.colored_label(
+                                                if *error { danger() } else { accent() },
+                                                notice,
+                                            );
+                                            if ui.small_button("×").clicked() {
+                                                dismiss = true;
+                                            }
+                                        });
                                     });
-                                });
-                            if dismiss {
-                                self.notice = None;
+                                if dismiss {
+                                    self.notice = None;
+                                }
                             }
-                        }
-                        match self.page {
-                            Page::Focus => {
-                                self.timer_card(ui, ctx);
-                                ui.add_space(10.0);
-                                self.history(ui, ctx, previous_click);
+                            match self.page {
+                                Page::Focus => {
+                                    self.timer_card(ui, ctx);
+                                    if !short && ui.available_width() >= 560. {
+                                        ui.add_space(8.);
+                                        self.recent.show(ui);
+                                    }
+                                    ui.add_space(if short { 4. } else { 10. });
+                                    self.history(ui, ctx, previous_click);
+                                }
+                                Page::Stats => self.stats(ui, ctx),
+                                Page::Settings => self.settings(ui, ctx),
+                                _ => self.history(ui, ctx, previous_click),
                             }
-                            Page::Stats => self.stats(ui),
-                            Page::Settings => self.settings(ui, ctx),
-                            _ => self.history(ui, ctx, previous_click),
-                        }
-                    });
+                        });
+                });
             });
         self.dialogs(ctx);
         self.resync_deadline();
         self.capture(ctx);
+        let refresh = if self.screenshot.is_some() {
+            Duration::from_millis(16)
+        } else if self
+            .run
+            .as_ref()
+            .is_some_and(|run| !run.clock.paused && !self.save_failed)
+        {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(2)
+        };
+        ctx.request_repaint_after(refresh);
     }
 }
 
@@ -1892,6 +1494,15 @@ fn configure_style(ctx: &egui::Context, palette: Palette) {
         .entry(FontFamily::Monospace)
         .or_default()
         .insert(0, "adwaita-mono".into());
+    fonts.font_data.insert(
+        "adwaita-semibold".into(),
+        egui::FontData::from_static(include_bytes!("../assets/AdwaitaSans-Semibold.ttf")).into(),
+    );
+    let mut heading_fonts = fonts.families[&FontFamily::Proportional].clone();
+    heading_fonts.insert(0, "adwaita-semibold".into());
+    fonts
+        .families
+        .insert(FontFamily::Name("semibold".into()), heading_fonts);
     ctx.set_fonts(fonts);
     ctx.set_visuals(if palette.dark {
         egui::Visuals::dark()
@@ -1900,20 +1511,43 @@ fn configure_style(ctx: &egui::Context, palette: Palette) {
     });
     let mut style = (*ctx.style()).clone();
     style.visuals.override_text_color = Some(palette.ink);
+    style.visuals.weak_text_color = Some(palette.muted);
+    style.visuals.hyperlink_color = palette.accent;
+    style.visuals.error_fg_color = palette.danger;
+    style.visuals.text_cursor.stroke.color = palette.accent;
     style.visuals.panel_fill = palette.background;
     style.visuals.window_fill = palette.surface;
     style.visuals.faint_bg_color = palette.background;
-    style.visuals.extreme_bg_color = palette.surface;
+    style.visuals.extreme_bg_color = palette.background;
+    style.visuals.text_edit_bg_color = Some(palette.surface);
+    style.visuals.window_corner_radius = 12.into();
+    style.visuals.window_stroke = Stroke::new(1.0_f32, palette.line);
+    style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
+    for widget in [
+        &mut style.visuals.widgets.noninteractive,
+        &mut style.visuals.widgets.inactive,
+        &mut style.visuals.widgets.hovered,
+        &mut style.visuals.widgets.active,
+        &mut style.visuals.widgets.open,
+    ] {
+        widget.corner_radius = 6.into();
+        widget.fg_stroke = Stroke::new(1.25_f32, palette.ink);
+        widget.bg_stroke = Stroke::new(1.0_f32, palette.line);
+        widget.expansion = 0.0;
+    }
     style.visuals.selection.bg_fill = palette.tint;
     style.visuals.selection.stroke = Stroke::new(1.0_f32, palette.accent);
     style.visuals.widgets.inactive.bg_fill = palette.background;
-    style.visuals.widgets.inactive.weak_bg_fill = palette.background;
+    style.visuals.widgets.inactive.weak_bg_fill = palette.surface;
     style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette.line);
     style.visuals.widgets.hovered.bg_fill = palette.tint;
     style.visuals.widgets.hovered.weak_bg_fill = palette.tint;
     style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, palette.accent);
     style.visuals.widgets.active.bg_fill = palette.tint;
     style.visuals.widgets.active.weak_bg_fill = palette.tint;
+    style.visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, palette.accent);
+    style.visuals.widgets.open.weak_bg_fill = palette.tint;
+    style.visuals.widgets.open.bg_fill = palette.tint;
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 6.0);
     style.spacing.interact_size.y = 29.0;
@@ -1923,6 +1557,10 @@ fn configure_style(ctx: &egui::Context, palette: Palette) {
     style
         .text_styles
         .insert(egui::TextStyle::Button, FontId::proportional(14.0));
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        FontId::new(23., FontFamily::Name("semibold".into())),
+    );
     ctx.set_style(style);
 }
 fn card() -> egui::Frame {
@@ -1936,9 +1574,14 @@ fn muted(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).color(subdued()).size(13.0));
 }
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String) {
-    ui.add_space(8.0);
-    ui.label(label);
-    ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
+    ui.add_space(5.0);
+    let caption = ui.label(heading(label, 12.).color(subdued()));
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .margin(egui::Margin::symmetric(8, 5))
+            .desired_width(f32::INFINITY),
+    )
+    .labelled_by(caption.id);
 }
 fn primary(ui: &mut egui::Ui, text: &str, width: f32) -> egui::Response {
     let foreground = if palette().dark {
@@ -1947,42 +1590,47 @@ fn primary(ui: &mut egui::Ui, text: &str, width: f32) -> egui::Response {
         Color32::WHITE
     };
     ui.add(
-        egui::Button::new(RichText::new(text).color(foreground).strong())
+        egui::Button::new(heading(text, 13.).color(foreground))
             .min_size(Vec2::new(width, 29.0))
             .fill(accent())
             .corner_radius(7),
     )
 }
-fn nav(ui: &mut egui::Ui, text: &str, active: bool) -> bool {
-    ui.add(
-        egui::Button::new(
-            RichText::new(text)
-                .color(if active { accent() } else { subdued() })
-                .strong(),
-        )
-        .fill(if active { tint() } else { Color32::TRANSPARENT })
-        .stroke(Stroke::NONE)
-        .corner_radius(7),
-    )
-    .clicked()
-}
-fn history_cells(ui: &mut egui::Ui, row: egui::Rect, cells: [RichText; 5]) -> [egui::Response; 5] {
-    let flexible = (row.width() - 310.0).max(0.0);
-    let mut widths = [134.0, flexible * 0.45, 76.0, flexible * 0.55, 100.0].into_iter();
+fn history_cells(
+    ui: &mut egui::Ui,
+    row: egui::Rect,
+    show_status: bool,
+    dot: Option<Color32>,
+    cells: [RichText; 5],
+) -> [egui::Response; 5] {
+    let date = if row.width() < 570. { 120. } else { 146. };
+    let status = if show_status { 98. } else { 0. };
+    let duration = 86.;
+    let flexible = (row.width() - date - status - duration).max(0.);
+    let widths = [flexible * 0.49, date, duration, flexible * 0.51, status];
     let mut left = row.left();
+    let mut index = 0;
     cells.map(|text| {
-        let right = left + widths.next().expect("column width");
+        let width = widths[index];
+        let first = index == 0;
+        index += 1;
+        if first && let Some(color) = dot {
+            ui.painter()
+                .circle_filled(egui::pos2(left + 12., row.center().y), 3.7, color);
+        }
+        let pad: f32 = if first && dot.is_some() { 22. } else { 8. };
         let cell = egui::Rect::from_min_max(
-            egui::pos2(left + 8.0, row.top()),
-            egui::pos2(right, row.bottom()),
+            egui::pos2(left + pad.min(width), row.top()),
+            egui::pos2(left + width, row.bottom()),
         );
-        left = right;
-        ui.new_child(
+        left += width;
+        let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(cell)
                 .layout(Layout::left_to_right(Align::Center)),
-        )
-        .add(egui::Label::new(text).truncate().selectable(false))
+        );
+        child.shrink_clip_rect(cell);
+        child.add(egui::Label::new(text).truncate().selectable(false))
     })
 }
 fn daily_focus_chart(
@@ -1990,6 +1638,7 @@ fn daily_focus_chart(
     sessions: &[&Session],
     include_calendar_days: bool,
     filter: &Filter,
+    colors: &ActivityColors,
 ) {
     let mut days: BTreeMap<String, BTreeMap<&str, Vec<&Session>>> = BTreeMap::new();
     for session in sessions {
@@ -2034,7 +1683,8 @@ fn daily_focus_chart(
                 .map(|s| s.duration_minutes)
                 .sum::<f64>()
         })
-        .fold(1.0_f64, f64::max);
+        .fold(0.0_f64, f64::max);
+    let scale = ChartScale::new(maximum);
     egui::ScrollArea::horizontal()
         .id_salt("daily-chart-scroll")
         .auto_shrink([false, true])
@@ -2046,35 +1696,7 @@ fn daily_focus_chart(
                 rect.max - Vec2::new(12.0, 40.0),
             );
             let painter = ui.painter().clone();
-            painter.text(
-                rect.min,
-                Align2::LEFT_TOP,
-                "Fokuszeit (Stunden)",
-                FontId::proportional(12.0),
-                subdued(),
-            );
-            for tick in 0..=4 {
-                let y = plot.bottom() - plot.height() * tick as f32 / 4.0;
-                painter.line_segment(
-                    [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
-                    Stroke::new(1.0_f32, hairline()),
-                );
-                painter.text(
-                    egui::pos2(plot.left() - 8.0, y),
-                    Align2::RIGHT_CENTER,
-                    axis_hours(maximum * tick as f64 / 4.0),
-                    FontId::proportional(12.0),
-                    subdued(),
-                );
-            }
-            painter.line_segment(
-                [plot.left_top(), plot.left_bottom()],
-                Stroke::new(1.0_f32, subdued()),
-            );
-            painter.line_segment(
-                [plot.left_bottom(), plot.right_bottom()],
-                Stroke::new(1.0_f32, subdued()),
-            );
+            scale.paint(&painter, rect, plot);
             let slot_width = plot.width() / days.len() as f32;
             let bar_width = (slot_width * 0.6).min(40.0);
             for (day_index, (day, activities)) in days.iter().enumerate() {
@@ -2083,12 +1705,13 @@ fn daily_focus_chart(
                 let mut total = 0.0;
                 for (activity, sessions) in activities {
                     for (index, session) in sessions.iter().enumerate() {
-                        let height = (session.duration_minutes / maximum) as f32 * plot.height();
+                        let height =
+                            (session.duration_minutes / scale.ceiling) as f32 * plot.height();
                         let segment = egui::Rect::from_min_size(
                             egui::pos2(x - bar_width / 2.0, bottom - height),
                             Vec2::new(bar_width, height),
                         );
-                        painter.rect_filled(segment, 2.0, activity_color(activity));
+                        painter.rect_filled(segment, 2.0, colors.get(activity));
                         painter.line_segment(
                             [segment.left_top(), segment.right_top()],
                             Stroke::new(1.0_f32, surface()),
@@ -2156,25 +1779,63 @@ fn daily_focus_chart(
             );
         });
     ui.add_space(4.0);
-    let activities: std::collections::BTreeSet<_> = sessions.iter().map(|s| &s.activity).collect();
+    activity_legend(
+        ui,
+        colors,
+        sessions.iter().map(|session| session.activity.as_str()),
+    );
+}
+
+fn activity_legend<'a>(
+    ui: &mut egui::Ui,
+    colors: &ActivityColors,
+    activities: impl Iterator<Item = &'a str>,
+) {
+    let labels: std::collections::BTreeSet<_> = activities.collect();
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Aktivitäten:").color(subdued()));
-        for activity in activities {
-            ui.horizontal(|ui| {
-                ui.colored_label(activity_color(activity), "●");
-                ui.label(activity);
-            });
-            ui.add_space(6.0);
+        for label in labels {
+            let mut item = egui::text::LayoutJob::default();
+            item.append(
+                "●  ",
+                0.,
+                egui::TextFormat::simple(FontId::proportional(11.), colors.get(label)),
+            );
+            item.append(
+                label,
+                0.,
+                egui::TextFormat::simple(FontId::proportional(12.), subdued()),
+            );
+            ui.add(egui::Label::new(item).truncate())
+                .on_hover_text(label);
         }
     });
 }
 
-fn activity_color(activity: &str) -> Color32 {
-    let palette = palette().activity;
-    let hash = activity.bytes().fold(0_usize, |hash, byte| {
-        hash.wrapping_mul(31).wrapping_add(byte as usize)
-    });
-    palette[hash % palette.len()]
+#[derive(Default)]
+struct ActivityColors {
+    slots: BTreeMap<String, usize>,
+}
+impl ActivityColors {
+    // Assign once for the workspace so filtering, editing and theme changes
+    // preserve the same key across the history, legends and charts.
+    fn register(&mut self, entries: &[Entry]) {
+        let new_names: std::collections::BTreeSet<_> = entries
+            .iter()
+            .flat_map(|entry| &entry.heads)
+            .map(|head| head.session.activity.as_str())
+            .filter(|name| !self.slots.contains_key(*name))
+            .collect();
+        let count = LIGHT.activity.len();
+        for name in new_names {
+            self.slots.insert(name.to_owned(), self.slots.len() % count);
+        }
+    }
+
+    fn get(&self, activity: &str) -> Color32 {
+        self.slots
+            .get(activity)
+            .map_or_else(subdued, |slot| palette().activity[*slot])
+    }
 }
 
 const MONTHS: [&str; 12] = [
@@ -2187,26 +1848,51 @@ fn short_date(date: &str) -> String {
         .unwrap_or_else(|_| date.to_string())
 }
 
-fn kpi(ui: &mut egui::Ui, value: &str, label: &str) {
-    egui::Frame::new()
-        .fill(tint())
-        .corner_radius(8)
-        .inner_margin(egui::Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_min_width(96.0);
-            ui.label(RichText::new(value).size(19.0).strong());
-            ui.label(RichText::new(label).size(12.0).color(subdued()));
-        });
+fn report_metrics(ui: &mut egui::Ui, summary: &stats::Summary) {
+    let (best_value, best_label) = summary
+        .best_day
+        .as_ref()
+        .map(|(date, minutes)| {
+            (
+                format_minutes(*minutes),
+                format!("Bester Tag · {}", short_date(date)),
+            )
+        })
+        .unwrap_or_else(|| ("–".into(), "Bester Tag".into()));
+    let metrics = [
+        ("Gesamtzeit", format_minutes(summary.total_minutes)),
+        ("Sitzungen", summary.sessions.to_string()),
+        ("Aktivitäten", summary.activities.to_string()),
+        ("Ø pro Tag", format_minutes(summary.average_per_active_day)),
+        (best_label.as_str(), best_value),
+        ("Tage in Folge", summary.streak.to_string()),
+    ];
+    let columns = if ui.available_width() >= 880. { 6 } else { 3 };
+    card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        for (row, group) in metrics.chunks(columns).enumerate() {
+            if row > 0 {
+                ui.separator();
+            }
+            ui.columns(columns, |cols| {
+                for (col, (label, value)) in cols.iter_mut().zip(group) {
+                    col.spacing_mut().item_spacing.y = 3.;
+                    col.add(egui::Label::new(heading(*label, 12.).color(subdued())).truncate())
+                        .on_hover_text(*label);
+                    col.add(egui::Label::new(heading(value, 20.)).truncate())
+                        .on_hover_text(value);
+                }
+            });
+        }
+    });
 }
 
 /// Stacked bars, one column per period, split into activity segments.
 fn stacked_bar_chart(
     ui: &mut egui::Ui,
-    y_title: &str,
     x_title: &str,
     bars: &[(String, BTreeMap<String, f64>)],
-    height: f32,
-    min_slot: f32,
+    colors: &ActivityColors,
 ) {
     if bars.iter().all(|(_, activities)| activities.is_empty()) {
         muted(ui, "In diesem Zeitraum gibt es noch keine Fokuszeit.");
@@ -2215,49 +1901,24 @@ fn stacked_bar_chart(
     let maximum = bars
         .iter()
         .map(|(_, activities)| activities.values().sum::<f64>())
-        .fold(1.0_f64, f64::max);
+        .fold(0.0_f64, f64::max);
+    let scale = ChartScale::new(maximum);
     egui::ScrollArea::horizontal()
         .id_salt(("stacked-bars", x_title))
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            let width = ui
-                .available_width()
-                .max(60.0 + bars.len() as f32 * min_slot);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+            let width = if bars.len() == 12 {
+                ui.available_width().max(48. + bars.len() as f32 * 25.)
+            } else {
+                ui.available_width().max(60. + bars.len() as f32 * 34.)
+            };
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 220.), Sense::hover());
             let plot = egui::Rect::from_min_max(
                 rect.min + Vec2::new(48.0, 28.0),
                 rect.max - Vec2::new(12.0, 40.0),
             );
             let painter = ui.painter().clone();
-            painter.text(
-                rect.min,
-                Align2::LEFT_TOP,
-                y_title,
-                FontId::proportional(12.0),
-                subdued(),
-            );
-            for tick in 0..=4 {
-                let y = plot.bottom() - plot.height() * tick as f32 / 4.0;
-                painter.line_segment(
-                    [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
-                    Stroke::new(1.0_f32, hairline()),
-                );
-                painter.text(
-                    egui::pos2(plot.left() - 8.0, y),
-                    Align2::RIGHT_CENTER,
-                    axis_hours(maximum * tick as f64 / 4.0),
-                    FontId::proportional(12.0),
-                    subdued(),
-                );
-            }
-            painter.line_segment(
-                [plot.left_top(), plot.left_bottom()],
-                Stroke::new(1.0_f32, subdued()),
-            );
-            painter.line_segment(
-                [plot.left_bottom(), plot.right_bottom()],
-                Stroke::new(1.0_f32, subdued()),
-            );
+            scale.paint(&painter, rect, plot);
             let slot_width = plot.width() / bars.len() as f32;
             let bar_width = (slot_width * 0.6).min(48.0);
             for (index, (label, activities)) in bars.iter().enumerate() {
@@ -2265,12 +1926,12 @@ fn stacked_bar_chart(
                 let mut bottom = plot.bottom();
                 let total: f64 = activities.values().sum();
                 for (activity, minutes) in activities {
-                    let bar_height = (*minutes / maximum) as f32 * plot.height();
+                    let bar_height = (*minutes / scale.ceiling) as f32 * plot.height();
                     let segment = egui::Rect::from_min_size(
                         egui::pos2(x - bar_width / 2.0, bottom - bar_height),
                         Vec2::new(bar_width, bar_height),
                     );
-                    painter.rect_filled(segment, 2.0, activity_color(activity));
+                    painter.rect_filled(segment, 2.0, colors.get(activity));
                     ui.interact(segment, ui.id().with((label, activity)), Sense::hover())
                         .on_hover_text(format!("{activity} · {}", format_minutes(*minutes)));
                     bottom -= bar_height;
@@ -2309,51 +1970,34 @@ fn stacked_bar_chart(
                 subdued(),
             );
         });
+    activity_legend(
+        ui,
+        colors,
+        bars.iter()
+            .flat_map(|(_, activities)| activities.keys().map(String::as_str)),
+    );
 }
 
 /// Simple single-series bar chart (weekdays, hours of day).
-fn simple_bar_chart(ui: &mut egui::Ui, y_title: &str, bars: &[(String, f64)], height: f32) {
+fn simple_bar_chart(ui: &mut egui::Ui, bars: &[(String, f64)], height: f32) {
     if bars.iter().all(|(_, value)| *value <= 0.0) {
         muted(ui, "Keine Daten für diesen Zeitraum.");
         return;
     }
-    let maximum = bars.iter().map(|(_, value)| *value).fold(1.0_f64, f64::max);
+    let maximum = bars.iter().map(|(_, value)| *value).fold(0.0_f64, f64::max);
+    let scale = ChartScale::new(maximum);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     let plot = egui::Rect::from_min_max(
         rect.min + Vec2::new(40.0, 24.0),
         rect.max - Vec2::new(10.0, 36.0),
     );
     let painter = ui.painter().clone();
-    painter.text(
-        rect.min,
-        Align2::LEFT_TOP,
-        y_title,
-        FontId::proportional(12.0),
-        subdued(),
-    );
-    for tick in 0..=4 {
-        let y = plot.bottom() - plot.height() * tick as f32 / 4.0;
-        painter.line_segment(
-            [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
-            Stroke::new(1.0_f32, hairline()),
-        );
-        painter.text(
-            egui::pos2(plot.left() - 6.0, y),
-            Align2::RIGHT_CENTER,
-            axis_hours(maximum * tick as f64 / 4.0),
-            FontId::proportional(11.0),
-            subdued(),
-        );
-    }
-    painter.line_segment(
-        [plot.left_bottom(), plot.right_bottom()],
-        Stroke::new(1.0_f32, subdued()),
-    );
+    scale.paint(&painter, rect, plot);
     let slot = plot.width() / bars.len() as f32;
     let bar_width = (slot * 0.6).min(36.0);
     for (index, (label, value)) in bars.iter().enumerate() {
         let x = plot.left() + slot * (index as f32 + 0.5);
-        let bar_height = (*value / maximum) as f32 * plot.height();
+        let bar_height = (*value / scale.ceiling) as f32 * plot.height();
         let segment = egui::Rect::from_min_size(
             egui::pos2(x - bar_width / 2.0, plot.bottom() - bar_height),
             Vec2::new(bar_width, bar_height),
@@ -2361,13 +2005,15 @@ fn simple_bar_chart(ui: &mut egui::Ui, y_title: &str, bars: &[(String, f64)], he
         painter.rect_filled(segment, 2.0, accent());
         ui.interact(segment, ui.id().with(("simple", label)), Sense::hover())
             .on_hover_text(format!("{label} · {}", format_minutes(*value)));
-        painter.text(
-            egui::pos2(x, plot.bottom() + 6.0),
-            Align2::CENTER_TOP,
-            label,
-            FontId::proportional(11.0),
-            subdued(),
-        );
+        if slot >= 19. || index % 2 == 0 {
+            painter.text(
+                egui::pos2(x, plot.bottom() + 6.0),
+                Align2::CENTER_TOP,
+                label,
+                FontId::proportional(11.0),
+                subdued(),
+            );
+        }
     }
 }
 
@@ -2378,7 +2024,7 @@ fn weekday_chart(ui: &mut egui::Ui, active: &[&Session]) {
         .enumerate()
         .map(|(index, label)| (label.to_string(), weekdays[index]))
         .collect();
-    simple_bar_chart(ui, "Fokuszeit (Stunden)", &bars, 150.0);
+    simple_bar_chart(ui, &bars, 150.0);
 }
 
 fn hour_chart(ui: &mut egui::Ui, active: &[&Session]) {
@@ -2386,10 +2032,15 @@ fn hour_chart(ui: &mut egui::Ui, active: &[&Session]) {
     let bars: Vec<(String, f64)> = (0..24)
         .map(|hour| (hour.to_string(), hours[hour as usize]))
         .collect();
-    simple_bar_chart(ui, "Fokuszeit (Stunden)", &bars, 150.0);
+    simple_bar_chart(ui, &bars, 150.0);
 }
 
-fn activity_ranking(ui: &mut egui::Ui, ranked: &[(String, f64)], total: f64) {
+fn activity_ranking(
+    ui: &mut egui::Ui,
+    ranked: &[(String, f64)],
+    total: f64,
+    colors: &ActivityColors,
+) {
     if ranked.is_empty() {
         muted(ui, "Noch keine Aktivitäten.");
         return;
@@ -2397,7 +2048,7 @@ fn activity_ranking(ui: &mut egui::Ui, ranked: &[(String, f64)], total: f64) {
     for (activity, minutes) in ranked.iter().take(8) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.colored_label(activity_color(activity), "●");
+            ui.colored_label(colors.get(activity), "●");
             ui.label(activity);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let share = if total > 0.0 {
@@ -2418,7 +2069,7 @@ fn activity_ranking(ui: &mut egui::Ui, ranked: &[(String, f64)], total: f64) {
         painter.rect_filled(
             egui::Rect::from_min_size(bar.min, Vec2::new(bar.width() * share as f32, 8.0)),
             4.0,
-            activity_color(activity),
+            colors.get(activity),
         );
         ui.add_space(6.0);
     }
@@ -2433,24 +2084,92 @@ fn clock_text(duration: Duration, countdown: bool) -> String {
     format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 fn format_minutes(minutes: f64) -> String {
-    if minutes <= 0.0 {
+    if minutes <= 0. {
         return "0 min".into();
     }
-    if minutes >= 60.0 {
-        format!("{} h {:02} min", minutes as u64 / 60, minutes as u64 % 60)
-    } else if minutes >= 1.0 {
-        format!("{minutes:.1} min")
+    if minutes < 1. {
+        return format!("{:.0} s", minutes * 60.);
+    }
+    let tenths = (minutes * 10.).round() as u64;
+    if tenths < 600 {
+        return if tenths.is_multiple_of(10) {
+            format!("{} min", tenths / 10)
+        } else {
+            format!("{},{} min", tenths / 10, tenths % 10)
+        };
+    }
+    let whole = minutes.round() as u64;
+    if whole.is_multiple_of(60) {
+        format!("{} h", whole / 60)
     } else {
-        format!("{:.0} s", minutes * 60.0)
+        format!("{} h {:02} min", whole / 60, whole % 60)
     }
 }
-/// Axis tick label in hours: whole hours without decimals, otherwise one decimal.
-fn axis_hours(minutes: f64) -> String {
-    let hours = minutes / 60.0;
-    if (hours - hours.round()).abs() < 0.05 {
-        format!("{:.0}", hours)
+/// Four equal intervals with a readable unit even for sub-minute sessions.
+struct ChartScale {
+    ceiling: f64,
+    tick: f64,
+    title: &'static str,
+}
+
+impl ChartScale {
+    fn new(max_minutes: f64) -> Self {
+        let (factor, title) = if max_minutes < 1. {
+            (60., "Fokuszeit (Sekunden)")
+        } else if max_minutes < 120. {
+            (1., "Fokuszeit (Minuten)")
+        } else {
+            (1. / 60., "Fokuszeit (Stunden)")
+        };
+        let raw_step = (max_minutes * factor / 4.).max(0.01);
+        let power = 10_f64.powf(raw_step.log10().floor());
+        let tick = [1., 2., 2.5, 5., 10.]
+            .into_iter()
+            .map(|step| step * power)
+            .find(|step| *step >= raw_step)
+            .unwrap_or(10. * power);
+        Self {
+            ceiling: 4. * tick / factor,
+            tick,
+            title,
+        }
+    }
+
+    fn paint(&self, painter: &egui::Painter, rect: egui::Rect, plot: egui::Rect) {
+        painter.text(
+            rect.left_top(),
+            Align2::LEFT_TOP,
+            self.title,
+            FontId::proportional(12.),
+            subdued(),
+        );
+        for i in 0..=4 {
+            let y = plot.bottom() - plot.height() * i as f32 / 4.;
+            painter.hline(plot.x_range(), y, Stroke::new(1.0_f32, hairline()));
+            let label = format!("{:.2}", self.tick * i as f64);
+            let label = label
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .replace('.', ",");
+            painter.text(
+                egui::pos2(plot.left() - 7., y),
+                Align2::RIGHT_CENTER,
+                label,
+                FontId::proportional(11.),
+                subdued(),
+            );
+        }
+    }
+}
+
+fn history_timestamp(timestamp: &str) -> String {
+    if let Some((date, rest)) = timestamp.split_once(['T', ' '])
+        && let Ok(day) = NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        && let Some(time) = rest.get(..5)
+    {
+        format!("{} · {time}", day.format("%d.%m.%Y"))
     } else {
-        format!("{hours:.1}")
+        short_timestamp(timestamp)
     }
 }
 fn short_timestamp(timestamp: &str) -> String {
@@ -3091,7 +2810,7 @@ mod tests {
                 output
                     .shapes
                     .iter()
-                    .any(|s| text_position(&s.shape, "15.0 min").is_some())
+                    .any(|s| text_position(&s.shape, "15 min").is_some())
             );
             assert!(
                 !output
@@ -3104,6 +2823,47 @@ mod tests {
         click(&mut app, &ctx, "CSV exportieren");
         assert!(app.dialog.is_none());
         assert!(app.notice.as_ref().is_some_and(|(_, error)| *error));
+    }
+
+    #[test]
+    fn report_figures_and_calendar_fit_after_repeated_layout() {
+        let (_dir, mut app, ctx) = app();
+        app.store
+            .create(Session::now("Gestaltung", 135.0, ""), None)
+            .unwrap();
+        app.reload();
+        app.page = Page::Stats;
+        for width in [626., 1000., 1180.] {
+            let size = Vec2::new(width, 900.);
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![], size);
+            }
+            let output = frame(&mut app, &ctx, vec![], size);
+            for label in ["Gesamtzeit", "Tage in Folge", "Jan", "Dez"] {
+                assert!(
+                    output.shapes.iter().any(|shape| {
+                        text_position(&shape.shape, label).is_some_and(|p| {
+                            shape.clip_rect.contains(p) && (0.0..width).contains(&p.x)
+                        })
+                    }),
+                    "{label} outside {width}-point window"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duration_labels_and_chart_units_cover_short_and_long_sessions() {
+        assert_eq!(format_minutes(0.25), "15 s");
+        assert_eq!(format_minutes(25.0), "25 min");
+        assert_eq!(format_minutes(42.5), "42,5 min");
+        assert_eq!(format_minutes(59.99), "1 h");
+        assert_eq!(format_minutes(125.0), "2 h 05 min");
+        for (maximum, unit) in [(0.25, "Sekunden"), (25., "Minuten"), (135., "Stunden")] {
+            let scale = ChartScale::new(maximum);
+            assert!(scale.title.contains(unit));
+            assert!(scale.ceiling >= maximum);
+        }
     }
 
     #[test]
