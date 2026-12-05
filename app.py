@@ -5,13 +5,14 @@ from datetime import datetime
 from pathlib import Path
 
 from textual import work
+from textual.events import Click
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import (Button, Checkbox, DataTable, Footer, Header, Input, Label,
-                             Select, Static, TabbedContent, TabPane)
+                             Select, Static)
 
 from database import Config, Store
 from sessions import Session, export_csv, filtered, totals
@@ -195,26 +196,144 @@ class ExportDialog(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class TableView(ModalScreen[None]):
+    """Modal screen for viewing Trash or Conflicts in a DataTable."""
+    BINDINGS = [("escape", "close", "Close")]
+
+    def __init__(self, entries, title, table_id, action_label=None, action_id=None):
+        super().__init__()
+        self.entries = entries
+        self.title_text = title
+        self.table_id = table_id
+        self.action_label = action_label
+        self.action_id = action_id
+
+    def compose(self):
+        with Vertical(id="table-dialog"):
+            yield Label(self.title_text)
+            table = DataTable(id=self.table_id, cursor_type="row")
+            table.add_columns("Date", "Activity", "Minutes", "Comment", "State")
+            for entry in self.entries:
+                r = entry.heads[0]
+                s = r.session
+                state = f"CONFLICT ({len(entry.heads)})" if entry.conflicted else "Trash" if r.deleted else "Active"
+                table.add_row(s.date, Text(s.activity), f"{s.duration_minutes:.2f}", Text(s.comment), state, key=entry.session_id)
+            yield table
+            with Horizontal(classes="buttons"):
+                if self.action_label and self.action_id:
+                    yield Button(self.action_label, id=self.action_id, variant="primary")
+                yield Button("Close", id="table-close")
+
+    def on_button_pressed(self, event):
+        if event.button.id == "table-close":
+            self.action_close()
+
+    def action_close(self):
+        self.dismiss(None)
+
+    def get_selected_entry(self):
+        """Get the currently selected entry from the table."""
+        table = self.query_one(f"#{self.table_id}", DataTable)
+        if not table.row_count:
+            return None
+        try:
+            row_key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
+            return next((e for e in self.entries if e.session_id == row_key), None)
+        except Exception:
+            return None
+
+
+class TrashModal(TableView):
+    """Modal for viewing and restoring trashed sessions."""
+    def __init__(self, entries):
+        super().__init__(entries, "🗑 Trash - Select a session to restore", "trash-table", "Restore selected", "modal-restore")
+
+    def on_button_pressed(self, event):
+        if event.button.id == "modal-restore":
+            entry = self.get_selected_entry()
+            if entry:
+                self.dismiss(entry)
+            else:
+                self.notify("Select a session first", severity="warning")
+        elif event.button.id == "table-close":
+            self.action_close()
+
+
+class ConflictModal(TableView):
+    """Modal for viewing and resolving conflicting sessions."""
+    def __init__(self, entries):
+        super().__init__(entries, "⚠ Conflicts - Select a session to resolve", "conflicts-table", "Review & resolve", "modal-resolve")
+
+    def on_button_pressed(self, event):
+        if event.button.id == "modal-resolve":
+            entry = self.get_selected_entry()
+            if entry:
+                self.dismiss(entry)
+            else:
+                self.notify("Select a session first", severity="warning")
+        elif event.button.id == "table-close":
+            self.action_close()
+
+
 class Snapo(App):
     TITLE = "Aftermath"
     SUB_TITLE = "Focus · history · sync"
     CSS = """
     Screen { background: $surface; }
+
+    /* ---- Dashboard grid ---- */
+    #dashboard { height: 1fr; grid-size: 2; grid-columns: 32 1fr; grid-rows: 1fr auto; }
+    #timer-panel { column-span: 1; row-span: 2; border-right: solid $panel; padding: 0 1; }
+    #main-panel { column-span: 1; row-span: 1; height: 1fr; padding: 0 1; }
+    #reports-panel { column-span: 1; row-span: 1; height: auto; max-height: 14; padding: 0 1;
+                     border-top: solid $panel; background: $panel; }
+
+    /* ---- Timer ---- */
+    #timer-display { height: 3; content-align: center middle; text-style: bold; border: round $accent;
+                     padding: 0 1; }
+    #timer-form Label { height: 1; margin-top: 1; }
+    #timer-form Input { height: 1; }
+    #timer-settings { height: auto; grid-size: 4; grid-columns: 1fr 1fr 1fr 1fr; grid-rows: auto auto; }
+    #timer-settings Label { height: 1; content-align: center middle; text-style: italic; }
+    #timer-settings Input { height: 1; }
+    #endless { margin-top: 1; height: 1; }
+    #timer-buttons { height: auto; margin-top: 1; grid-size: 2; grid-columns: 1fr 1fr; }
+    #timer-buttons Button { margin: 0 1 1 0; }
+
+    /* ---- Main panel ---- */
+    #filter-row { height: 1; margin-top: 0; }
+    #filter-row Input { width: 1fr; height: 1; }
+    #filter-error { height: auto; color: $error; }
+    #history { height: 1fr; }
+    #action-row { height: auto; margin-top: 0; }
+    #action-row Button { margin-right: 1; height: 1; min-width: 10; }
+
+    /* ---- Reports ---- */
+    #reports-panel Header { display: none; }
+    #reports-heading { height: 1; text-style: bold; }
+    #reports-split { height: auto; grid-size: 2; grid-columns: 1fr 1fr; }
+    #daily-totals, #weekly-totals { height: auto; padding: 0 1; }
+    #daily-totals { border-right: solid $panel; }
+    #daily-chart { height: auto; max-height: 8; }
+    #report-export { height: 1; margin-top: 1; }
+
+    /* ---- Bottom bar / tiles ---- */
     #bottom-bar { dock: bottom; height: auto; }
     #bottom-bar Footer { dock: none; }
-    #sync-status { height: auto; max-height: 4; padding: 0 1; background: $panel; }
-    TabPane { padding: 1 2; }
+    #status-row { height: auto; padding: 0 1; background: $panel; }
+    #tile-row { height: 3; }
+    .tile { width: auto; min-width: 16; height: 3; padding: 0 2; content-align: center middle;
+            border: round $primary; margin-right: 1; }
+    .tile.has-items { border: round $warning; }
+    #sync-status { width: 1fr; height: 3; padding: 0 1; content-align-vertical: middle; }
+
+    /* ---- Shared ---- */
     .buttons { height: auto; min-height: 3; margin-top: 1; }
     .buttons Button { margin-right: 1; }
-    .filter-row { height: 3; }
-    .filter-row Input { width: 1fr; }
-    #timer-display { height: 5; content-align: center middle; text-style: bold; border: round $accent; }
-    #timer-form { height: auto; }
-    .setting { width: 1fr; height: auto; padding-right: 1; }
-    #reports-body { height: 1fr; }
-    DataTable { height: 1fr; }
     ModalScreen { align: center middle; background: $background 70%; }
     #dialog { width: 80; max-width: 95%; height: auto; padding: 1 2; border: thick $accent; background: $surface; }
+    #table-dialog { width: 120; max-width: 98%; height: 80%; padding: 1 2; border: thick $accent; background: $surface; }
+    #table-dialog DataTable { height: 1fr; margin-top: 1; }
     #editor-dialog { width: 90; max-width: 95%; height: 90%; padding: 1 2; border: thick $accent; background: $surface; }
     #editor-fields { height: 1fr; }
     #editor-error, #export-error { color: $error; height: auto; }
@@ -223,7 +342,8 @@ class Snapo(App):
     BINDINGS = [Binding("ctrl+q", "request_quit", "Quit", priority=True),
                 Binding("ctrl+c", "request_quit", show=False, priority=True),
                 Binding("ctrl+n", "add", "Add"), Binding("ctrl+e", "edit", "Edit"),
-                Binding("ctrl+d", "delete", "Trash"), Binding("ctrl+r", "restore", "Restore"),
+                Binding("ctrl+d", "delete", "Trash"), Binding("ctrl+t", "view_trash", "Trash view"),
+                Binding("ctrl+f", "view_conflicts", "Conflicts"),
                 Binding("ctrl+s", "sync_now", "Sync"), Binding("f5", "reload", "Refresh"),
                 Binding("f2", "pause_timer", "Pause/resume")]
 
@@ -232,6 +352,8 @@ class Snapo(App):
         self.store = store or Store()
         self.auto_sync = auto_sync
         self.entries = []
+        self.trash_entries = []
+        self.conflict_entries = []
         self.timer = None
         self.phase = "Work"
         self.cycle = 0
@@ -247,64 +369,65 @@ class Snapo(App):
 
     def compose(self) -> ComposeResult:
         yield Header()
-        with TabbedContent(initial="timer-tab", id="tabs"):
-            with TabPane("Timer", id="timer-tab"):
-                with VerticalScroll():
-                    yield Static("Ready to focus", id="timer-display", markup=False)
-                    with Vertical(id="timer-form"):
-                        yield Label("Activity")
-                        yield Input(placeholder="What are you working on?", id="activity")
-                        yield Label("Comment")
-                        yield Input(id="comment")
-                        with Horizontal(classes="buttons"):
-                            for name, label, value in (("work", "Work minutes", "25"), ("short", "Short break", "5"),
-                                                        ("long", "Long break", "15"), ("cycles", "Cycles", "4")):
-                                with Vertical(classes="setting"):
-                                    yield Label(label)
-                                    yield Input(value, id=f"timer-{name}")
-                        yield Checkbox("Endless session", id="endless")
-                    with Horizontal(classes="buttons"):
-                        yield Button("Start", id="start", variant="primary")
-                        yield Button("Pause / resume", id="pause")
-                        yield Button("Save & stop", id="save")
-                        yield Button("Discard", id="discard", variant="error")
-            with TabPane("History", id="history-tab"):
-                with Horizontal(classes="filter-row"):
-                    yield Input(placeholder="Search activity, comment, timestamp", id="search")
-                    yield Input(placeholder="Activity contains…", id="filter-activity")
-                with Horizontal(classes="filter-row"):
+        with Grid(id="dashboard"):
+            # Left: Timer panel
+            with Vertical(id="timer-panel"):
+                yield Static("Ready to focus", id="timer-display", markup=False)
+                with Vertical(id="timer-form"):
+                    yield Label("Activity")
+                    yield Input(placeholder="What are you working on?", id="activity")
+                    yield Label("Comment")
+                    yield Input(id="comment")
+                    yield Label("Pomodoro settings")
+                    with Grid(id="timer-settings"):
+                        yield Label("Work")
+                        yield Label("Break")
+                        yield Label("Long")
+                        yield Label("Cycles")
+                        yield Input("25", id="timer-work")
+                        yield Input("5", id="timer-short")
+                        yield Input("15", id="timer-long")
+                        yield Input("4", id="timer-cycles")
+                    yield Checkbox("Endless session", id="endless")
+                with Grid(id="timer-buttons"):
+                    yield Button("Start", id="start", variant="primary")
+                    yield Button("Pause", id="pause")
+                    yield Button("Save", id="save")
+                    yield Button("Discard", id="discard", variant="error")
+            # Right top: Filters + History
+            with Vertical(id="main-panel"):
+                with Horizontal(id="filter-row"):
+                    yield Input(placeholder="Search…", id="search")
+                    yield Input(placeholder="Activity…", id="filter-activity")
                     yield Input(placeholder="From YYYY-MM-DD", id="since")
                     yield Input(placeholder="Through YYYY-MM-DD", id="until")
                 yield Static("", id="filter-error", markup=False)
                 yield DataTable(id="history", cursor_type="row")
-                with Horizontal(classes="buttons"):
+                with Horizontal(id="action-row"):
                     yield Button("Add", id="add")
                     yield Button("Edit", id="edit")
-                    yield Button("Move to Trash", id="delete")
+                    yield Button("Trash", id="delete")
                     yield Button("Export CSV", id="export")
-            with TabPane("Reports", id="reports-tab"):
-                yield Static("Uses the History filters. Deleted and conflicted sessions are excluded.")
-                with VerticalScroll(id="reports-body"):
-                    yield DailyChart(id="daily-chart")
-                    yield Static("", id="reports", markup=False)
-                with Horizontal(classes="buttons"):
-                    yield Button("Export CSV", id="report-export")
-            with TabPane("Trash", id="trash-tab"):
-                yield DataTable(id="trash", cursor_type="row")
-                with Horizontal(classes="buttons"):
-                    yield Button("Restore selected", id="restore")
-            with TabPane("Conflicts", id="conflicts-tab"):
-                yield Static("Competing edits are retained and excluded from reports until resolved.")
-                yield DataTable(id="conflicts", cursor_type="row")
-                with Horizontal(classes="buttons"):
-                    yield Button("Review & resolve", id="resolve", variant="primary")
+            # Right bottom: Reports
+            with Vertical(id="reports-panel"):
+                yield Static("📊 Reports", id="reports-heading")
+                with Grid(id="reports-split"):
+                    with Vertical(id="daily-totals"):
+                        yield Static("", id="reports", markup=False)
+                    with Vertical(id="weekly-totals"):
+                        yield DailyChart(id="daily-chart")
+                yield Button("Export CSV", id="report-export")
+        # Bottom bar with status tiles
         with Vertical(id="bottom-bar"):
-            yield Static("Opening local database…", id="sync-status", markup=False)
+            with Horizontal(id="status-row"):
+                with Horizontal(id="tile-row"):
+                    yield Static("🗑 Trash (0)", id="trash-tile", classes="tile")
+                    yield Static("⚠ Conflicts (0)", id="conflict-tile", classes="tile")
+                yield Static("Opening local database…", id="sync-status", markup=False)
             yield Footer()
 
     async def on_mount(self):
-        for name in ("history", "trash", "conflicts"):
-            self.query_one(f"#{name}", DataTable).add_columns("Date", "Activity", "Minutes", "Comment", "State")
+        self.query_one("#history", DataTable).add_columns("Date", "Activity", "Minutes", "Comment", "State")
         self.set_interval(0.2, self.tick)
         self.set_interval(2, self.poll_history)
         if self.auto_sync:
@@ -371,36 +494,61 @@ class Snapo(App):
             self.query_one("#filter-error", Static).update(str(error))
             return
         self.query_one("#filter-error", Static).update("")
-        for name, entries in (("history", active), ("trash", filtered(self.entries, view="trash")),
-                              ("conflicts", filtered(self.entries, view="conflicts"))):
-            table = self.query_one(f"#{name}", DataTable)
-            selected = self.selected_id(name)
-            table.clear()
-            for entry in entries:
-                r = entry.heads[0]
-                s = r.session
-                state = f"CONFLICT ({len(entry.heads)})" if entry.conflicted else "Trash" if r.deleted else "Active"
-                table.add_row(s.date, Text(s.activity), f"{s.duration_minutes:.2f}", Text(s.comment), state, key=entry.session_id)
-            if selected and selected in table.rows:
-                table.move_cursor(row=table.get_row_index(selected))
+        
+        # Update history table
+        table = self.query_one("#history", DataTable)
+        selected = self.selected_id()
+        table.clear()
+        for entry in active:
+            r = entry.heads[0]
+            s = r.session
+            state = "Active"
+            table.add_row(s.date, Text(s.activity), f"{s.duration_minutes:.2f}", Text(s.comment), state, key=entry.session_id)
+        if selected and selected in table.rows:
+            table.move_cursor(row=table.get_row_index(selected))
+        
+        # Update trash and conflict tiles
+        trash_entries = filtered(self.entries, view="trash")
+        conflict_entries = filtered(self.entries, view="conflicts")
+        
+        trash_tile = self.query_one("#trash-tile", Static)
+        trash_tile.update(f"🗑 Trash ({len(trash_entries)})")
+        if trash_entries:
+            trash_tile.add_class("has-items")
+        else:
+            trash_tile.remove_class("has-items")
+        
+        conflict_tile = self.query_one("#conflict-tile", Static)
+        conflict_tile.update(f"⚠ Conflicts ({len(conflict_entries)})")
+        if conflict_entries:
+            conflict_tile.add_class("has-items")
+        else:
+            conflict_tile.remove_class("has-items")
+        
+        # Store entries for modal views
+        self.trash_entries = trash_entries
+        self.conflict_entries = conflict_entries
+        
+        # Update reports
         daily, weekly = totals(active)
         self.query_one("#daily-chart", DailyChart).set_entries(active)
-        lines = ["DAILY TOTALS", *[f"{day}  {activity}: {minutes:.2f} min" for (day, activity), minutes in sorted(daily.items(), reverse=True)],
-                 "", "WEEKLY TOTALS", *[f"{week}  {activity}: {minutes:.2f} min" for (week, activity), minutes in sorted(weekly.items(), reverse=True)]]
-        self.query_one("#reports", Static).update("\n".join(lines))
+        
+        # Format daily totals
+        daily_lines = ["Today", *[f"{activity}: {minutes:.1f}m" for (day, activity), minutes in sorted(daily.items(), reverse=True)][:5]]
+        self.query_one("#reports", Static).update("\n".join(daily_lines) if len(daily_lines) > 1 else "Today\nNo activity")
 
     def on_input_changed(self, event):
         if event.input.id in {"search", "filter-activity", "since", "until"} and self.ready:
             self.render_history()
 
-    def selected_id(self, name):
-        table = self.query_one(f"#{name}", DataTable)
+    def selected_id(self):
+        table = self.query_one("#history", DataTable)
         if not table.row_count:
             return None
         return table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
 
-    def selected(self, name="history"):
-        sid = self.selected_id(name)
+    def selected(self):
+        sid = self.selected_id()
         return next((e for e in self.entries if e.session_id == sid), None)
 
     def editor_done(self, saved):
@@ -429,10 +577,23 @@ class Snapo(App):
         self.push_screen(Question("Move this session to Trash on all synced devices?"),
                          lambda result: self.change_deleted(entry, True) if result == "yes" else None)
 
+    def action_view_trash(self):
+        """Open the trash modal."""
+        if hasattr(self, 'trash_entries') and self.trash_entries:
+            self.push_screen(TrashModal(self.trash_entries))
+        else:
+            self.notify("Trash is empty", severity="information")
+
+    def action_view_conflicts(self):
+        """Open the conflicts modal."""
+        if hasattr(self, 'conflict_entries') and self.conflict_entries:
+            self.push_screen(ConflictModal(self.conflict_entries))
+        else:
+            self.notify("No conflicts", severity="information")
+
     def action_restore(self):
-        entry = self.selected("trash")
-        if entry:
-            self.change_deleted(entry, False)
+        # Restore is now handled via the trash tile modal
+        pass
 
     @work(exit_on_error=False)
     async def change_deleted(self, entry, deleted):
@@ -597,18 +758,41 @@ class Snapo(App):
             self.action_edit()
         elif identifier == "delete":
             self.action_delete()
-        elif identifier == "restore":
-            self.action_restore()
-        elif identifier == "resolve":
-            entry = self.selected("conflicts")
-            if entry:
-                self.push_screen(Editor(entry, resolving=True), self.editor_done)
         elif identifier in {"export", "report-export"}:
             try:
                 self.push_screen(ExportDialog(self.active_entries()),
                                  lambda done: self.notify("CSV exported") if done else None)
             except ValueError as error:
                 self.notify(str(error), severity="error")
+        elif identifier == "modal-restore":
+            # Handle restore from trash modal
+            screen = self.screen
+            if isinstance(screen, TrashModal):
+                entry = screen.get_selected_entry()
+                if entry:
+                    screen.dismiss(None)
+                    self.change_deleted(entry, False)
+        elif identifier == "modal-resolve":
+            # Handle resolve from conflicts modal
+            screen = self.screen
+            if isinstance(screen, ConflictModal):
+                entry = screen.get_selected_entry()
+                if entry:
+                    screen.dismiss(None)
+                    self.push_screen(Editor(entry, resolving=True), self.editor_done)
+
+    def on_click(self, event: Click) -> None:
+        """Handle clicks on the trash and conflict tiles."""
+        if event.control.id == "trash-tile":
+            if hasattr(self, 'trash_entries') and self.trash_entries:
+                self.push_screen(TrashModal(self.trash_entries))
+            else:
+                self.notify("No items in trash", severity="information")
+        elif event.control.id == "conflict-tile":
+            if hasattr(self, 'conflict_entries') and self.conflict_entries:
+                self.push_screen(ConflictModal(self.conflict_entries))
+            else:
+                self.notify("No conflicts", severity="information")
 
 
 def main():
