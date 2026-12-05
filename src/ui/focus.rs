@@ -371,7 +371,7 @@ impl Aftermath {
             .clicked()
             || submit
         {
-            self.start_timer(now);
+            self.start_timer(ctx, now);
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().button_padding = vec2(5., 3.);

@@ -72,7 +72,10 @@ cargo run --release --locked -- --db /pfad/aftermath-desktop.db --sync
 
 Alternativ lässt sich die konfigurierte Verbindung in den Einstellungen für die
 aktuelle Sitzung einschalten. Für automatischen Sync bei jedem Start verwende
-`--sync`. Synchronisiert wird nach Änderungen und alle 15 Sekunden im Hintergrund;
+`--sync`. Standardmäßig wird nach Änderungen und alle 15 Sekunden im Hintergrund
+synchronisiert; in den Einstellungen lässt sich stattdessen der Ereignis-Modus
+wählen, der nur zu Ereignissen abgleicht (App-Start, Sitzungsstart,
+Sitzungsende und jede eigene Änderung) und auf den Hintergrundstakt verzichtet.
 Timer und Oberfläche bleiben bedienbar. Die Statusleiste zeigt ausstehende
 Revisionen, den letzten Erfolg und Fehler. Offline-Arbeit bleibt lokal gespeichert
 und wird beim nächsten erfolgreichen Abgleich hochgeladen.

@@ -1,5 +1,5 @@
 use super::{
-    Aftermath, Dialog, Palette, Theme, accent, background, card,
+    Aftermath, Dialog, Palette, SyncMode, Theme, accent, background, card,
     components::{Action, Icon, heading},
     danger, hairline, ink, muted, subdued, surface,
 };
@@ -84,6 +84,36 @@ impl Aftermath {
                             self.start_sync(ctx);
                         }
                     }
+                    ui.add_space(6.);
+                    muted(ui, "Synchronisieren");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(
+                                self.preferences.sync_mode == SyncMode::Interval,
+                                "Nach jeder Änderung und alle 15 Sekunden",
+                            )
+                            .on_hover_text(
+                                "Hält die Cloud fortlaufend auf dem neuesten Stand.",
+                            )
+                            .clicked()
+                        {
+                            self.preferences.sync_mode = SyncMode::Interval;
+                        }
+                        if ui
+                            .selectable_label(
+                                self.preferences.sync_mode == SyncMode::Events,
+                                "Nur bei Ereignissen",
+                            )
+                            .on_hover_text(
+                                "Abgleich nur zu Ereignissen: App-Start, Sitzungsstart, \
+                                 Sitzungsende und jede eigene Änderung. Kein regelmäßiger \
+                                 Hintergrundstakt.",
+                            )
+                            .clicked()
+                        {
+                            self.preferences.sync_mode = SyncMode::Events;
+                        }
+                    });
                 }
                 Err(message) => {
                     ui.label(message);
@@ -92,7 +122,16 @@ impl Aftermath {
             }
             if let Some(error) = &self.sync_error { ui.colored_label(danger(),error); }
             ui.collapsing("Verbindungsdetails", |ui| {
-                muted(ui, "Bei aktiver Verbindung werden Sitzungen nach jeder Änderung und alle 15 Sekunden abgeglichen. Aktive Timer bleiben auf diesem Gerät.");
+                match self.preferences.sync_mode {
+                    SyncMode::Interval => muted(
+                        ui,
+                        "Bei aktiver Verbindung werden Sitzungen nach jeder Änderung und alle 15 Sekunden abgeglichen. Aktive Timer bleiben auf diesem Gerät.",
+                    ),
+                    SyncMode::Events => muted(
+                        ui,
+                        "Bei aktiver Verbindung wird nur bei Ereignissen abgeglichen: App-Start, Sitzungsstart, Sitzungsende und jede eigene Änderung. Aktive Timer bleiben auf diesem Gerät.",
+                    ),
+                }
                 muted(ui, "Bei einem Verbindungsfehler bleiben Änderungen lokal gespeichert. Jeder Rechner braucht eine eigene Desktop-Datei. Python-Cloud-Datenbanken müssen Schema v2 verwenden.");
             });
         });

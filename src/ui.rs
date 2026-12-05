@@ -34,6 +34,18 @@ pub enum Theme {
     Dark,
 }
 
+/// Wann die Cloud-Synchronisierung automatisch angestoßen wird.
+/// `Interval` hält die Cloud fortlaufend aktuell; `Events` synchronisiert
+/// nur zu Ereignissen (App-Start, Sitzungsstart, Sitzungsende, Änderungen)
+/// und verzichtet auf den regelmäßigen Hintergrundstakt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncMode {
+    #[default]
+    Interval,
+    Events,
+}
+
 #[derive(Clone, Copy)]
 struct Palette {
     dark: bool,
@@ -201,6 +213,7 @@ struct Preferences {
     stats_year: i32,
     stats_granularity: bool,
     theme: Theme,
+    sync_mode: SyncMode,
 }
 
 struct Editor {
@@ -463,13 +476,18 @@ impl Aftermath {
             }
         }
         if self.remote.is_some()
+            && self.syncs_on_interval()
             && self.syncing.is_none()
             && self.last_sync_attempt.elapsed() >= Duration::from_secs(15)
         {
             self.start_sync(ctx);
         }
     }
-    fn start_timer(&mut self, now: Instant) {
+    /// Im Ereignis-Modus läuft kein regelmäßiger Hintergrund-Abgleich.
+    fn syncs_on_interval(&self) -> bool {
+        self.preferences.sync_mode == SyncMode::Interval
+    }
+    fn start_timer(&mut self, ctx: &egui::Context, now: Instant) {
         match Run::new(
             self.preferences.plan.clone(),
             self.preferences.activity.clone(),
@@ -480,12 +498,17 @@ impl Aftermath {
                 self.run = Some(run);
                 self.save_failed = false;
                 self.notice = None;
+                // Ereignis-Modus: vor Sitzungsstart einmal abgleichen,
+                // damit Änderungen anderer Geräte vorliegen.
+                if !self.syncs_on_interval() {
+                    self.start_sync(ctx);
+                }
             }
             Err(e) => self.notify(e.to_string(), true),
         }
     }
     /// Applies a `prodz`-style command line from the focus panel and starts it.
-    fn execute_command(&mut self, now: Instant) {
+    fn execute_command(&mut self, ctx: &egui::Context, now: Instant) {
         match command::parse(&self.command) {
             Ok(definition) => {
                 let preferences = &mut self.preferences;
@@ -510,7 +533,7 @@ impl Aftermath {
                 if let Some(endless) = definition.endless {
                     preferences.plan.endless = endless;
                 }
-                self.start_timer(now);
+                self.start_timer(ctx, now);
                 if self.run.is_some() {
                     self.command.clear();
                 }
@@ -749,7 +772,7 @@ impl Aftermath {
             );
             let submit = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.button("Starten").clicked() || submit {
-                self.execute_command(now);
+                self.execute_command(ui.ctx(), now);
             }
         });
         muted(
@@ -2637,6 +2660,36 @@ mod tests {
         assert!(app.syncing.is_some());
         click(&mut app, &ctx, "Fortsetzen");
         assert!(!app.run.as_ref().unwrap().clock.paused);
+    }
+
+    #[test]
+    fn sync_mode_option_switches_interval_and_event_sync() {
+        let (_dir, mut app, ctx) = app();
+        app.configured = Ok(Remote {
+            url: "libsql://beispiel.turso.io".into(),
+            token: "token".into(),
+        });
+        assert_eq!(app.preferences.sync_mode, SyncMode::Interval);
+        assert!(app.syncs_on_interval());
+        app.page = Page::Settings;
+        click(&mut app, &ctx, "Nur bei Ereignissen");
+        assert_eq!(app.preferences.sync_mode, SyncMode::Events);
+        assert!(!app.syncs_on_interval());
+        click(&mut app, &ctx, "Nach jeder Änderung und alle 15 Sekunden");
+        assert_eq!(app.preferences.sync_mode, SyncMode::Interval);
+        assert!(app.syncs_on_interval());
+    }
+
+    #[test]
+    fn timer_starts_normally_in_event_mode() {
+        let (_dir, mut app, ctx) = app();
+        app.preferences.activity = "Fokus".into();
+        app.preferences.sync_mode = SyncMode::Events;
+        assert!(!app.syncs_on_interval());
+        click(&mut app, &ctx, "Fokus starten");
+        assert!(app.run.is_some());
+        // Ohne konfigurierte Cloud startet der Ereignis-Abgleich nicht.
+        assert!(app.syncing.is_none());
     }
 
     #[test]
